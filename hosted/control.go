@@ -17,14 +17,16 @@ import (
 )
 
 type principal struct {
-	MaxActive   int      `json:"max_active,omitempty"`
-	TokenBudget int64    `json:"token_budget,omitempty"`
-	Name        string   `json:"name"`
-	Role        string   `json:"role"`
-	TokenFile   string   `json:"token_file"`
-	Skills      []string `json:"skills"`
-	Targets     []string `json:"targets"`
-	key         string
+	ObserverFile string `json:"observer_token_file,omitempty"`
+	observer     string
+	MaxActive    int      `json:"max_active,omitempty"`
+	TokenBudget  int64    `json:"token_budget,omitempty"`
+	Name         string   `json:"name"`
+	Role         string   `json:"role"`
+	TokenFile    string   `json:"token_file"`
+	Skills       []string `json:"skills"`
+	Targets      []string `json:"targets"`
+	key          string
 }
 type controlConfig struct {
 	Site       string      `json:"site"`
@@ -132,6 +134,14 @@ func newController(cfg controlConfig) (*controller, error) {
 		p.key = key
 		seen[p.Name] = true
 		keys[key] = true
+		p.observer = ""
+		if p.ObserverFile != "" {
+			p.observer, e = token(p.ObserverFile)
+			if p.Role != "agent" || e != nil || keys[p.observer] {
+				return nil, errors.New("require a unique observer credential on an agent")
+			}
+			keys[p.observer] = true
+		}
 	}
 	l, e := openLedger(cfg)
 	if e != nil {
@@ -423,6 +433,26 @@ func withinBudget(s snapshot, p principal, b plan) bool {
 	return (p.MaxActive == 0 || active <= p.MaxActive) && (p.TokenBudget == 0 || tokens <= p.TokenBudget)
 }
 
+// Observers see progress for one author. Construct a new view so that
+// newly added inputs and receipt fields remain private by default.
+func progress(t *task) any {
+	b := t.Plan
+	shards := make([]map[string]any, 0, len(t.Shards))
+	for _, sh := range t.Shards {
+		row := map[string]any{"owner": sh.Owner, "attempt": sh.Attempt, "confirmed": sh.Confirmed, "until": sh.Until}
+		if sh.Receipt != nil {
+			row["receipt"] = map[string]string{"outcome": sh.Receipt.Outcome}
+		}
+		shards = append(shards, row)
+	}
+	v := map[string]any{"author": t.Author, "approval": t.Approval, "state": t.State, "shards": shards,
+		"plan": map[string]any{"id": b.ID, "kind": b.Kind, "target": b.Target, "after": b.After, "deadline": b.Deadline}}
+	if b.Kind == "sum" && t.State == "completed" {
+		v["sum"] = t.Sum
+	}
+	return v
+}
+
 func (c *controller) act(s snapshot, p principal, path, method string, raw []byte, now int64) (int, any, bool) {
 	if path == "/v1/tasks" && method == "POST" && p.Role == "agent" {
 		var b plan
@@ -530,6 +560,12 @@ func (c *controller) act(s snapshot, p principal, path, method string, raw []byt
 	if t == nil {
 		return 404, nil, false
 	}
+	if p.Role == "observer" {
+		if t.Author != p.Name || method != "GET" || op != "" {
+			return 404, nil, false
+		}
+		return 200, progress(t), false
+	}
 	owner := t.Author == p.Name && p.Role == "agent"
 	reviewer := p.Role == "approver" && permitted(p, t.Plan.Kind, t.Plan.Target)
 	if method == "GET" && op == "" && (owner || reviewer) {
@@ -573,9 +609,20 @@ func (c *controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	var p principal
 	for _, a := range c.cfg.Principals {
+		if a.observer != "" && hmac.Equal([]byte("Bearer "+a.observer), []byte(r.Header.Get("Authorization"))) {
+			p = a
+			p.Role = "observer"
+		}
 		if hmac.Equal([]byte("Bearer "+a.key), []byte(r.Header.Get("Authorization"))) {
 			p = a
 		}
+	}
+	if p.Role == "observer" {
+		if r.Method != "GET" || !strings.HasPrefix(r.URL.Path, "/v1/tasks/") {
+			fail(w, 403, "read only")
+			return
+		}
+		w.Header().Set("X-Furcate-Access", "observe")
 	}
 	if p.Name == "" {
 		fail(w, 401, "unauthorized")

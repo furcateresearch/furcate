@@ -46,10 +46,11 @@ type Backend struct {
 	Slots           int               `json:"slots"`
 }
 type Config struct {
-	Listen    string    `json:"listen"`
-	TokenFile string    `json:"token_file"`
-	Model     string    `json:"model"`
-	Backends  []Backend `json:"backends"`
+	ObserverFile string    `json:"observer_token_file,omitempty"`
+	Listen       string    `json:"listen"`
+	TokenFile    string    `json:"token_file"`
+	Model        string    `json:"model"`
+	Backends     []Backend `json:"backends"`
 }
 type worker struct {
 	jobCancel                      bool
@@ -66,6 +67,7 @@ type worker struct {
 	retryAfter                     time.Time
 }
 type pool struct {
+	observer     string
 	mu           sync.Mutex
 	nodes        []*worker
 	aliases      []string
@@ -98,6 +100,12 @@ func newPool(c Config) (*pool, error) {
 		return nil, e
 	}
 	p := &pool{model: c.Model, token: key, client: &http.Client{Timeout: 17 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: 8}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	if c.ObserverFile != "" {
+		p.observer, e = token(c.ObserverFile)
+		if e != nil || p.observer == key {
+			return nil, errors.New("require a separate gateway observer credential")
+		}
+	}
 	seen := map[string]bool{}
 	routes := map[string]bool{}
 	for _, b := range c.Backends {
@@ -244,7 +252,15 @@ func fail(w http.ResponseWriter, status int, msg string) {
 func (p *pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+p.token)) != 1 {
+	auth := []byte(r.Header.Get("Authorization"))
+	if p.observer != "" && subtle.ConstantTimeCompare(auth, []byte("Bearer "+p.observer)) == 1 {
+		path := r.URL.Path
+		if r.Method != "GET" || !(path == "/v1/compute" || path == "/v1/capabilities" || path == "/v1/models" || strings.HasPrefix(path, "/v1/jobs/")) {
+			fail(w, 403, "read only")
+			return
+		}
+		w.Header().Set("X-Furcate-Access", "observe")
+	} else if subtle.ConstantTimeCompare(auth, []byte("Bearer "+p.token)) != 1 {
 		fail(w, 401, "unauthorized")
 		return
 	}

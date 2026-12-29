@@ -155,3 +155,11 @@ A database path uses exclusive local bbolt storage. For multiple controllers **r
 The task ledger is a single bounded record. Updates compare the committed modification revision. Loss of quorum fails closed. Admission reserves room for results and returns 507 when full. Total stored size is at most 768 KiB per site, suitable for small deployments. Terminal tasks age out on access one day after the deadline, except unresolved cases. Export receipts separately for long-term auditing. This ledger covers hosted tasks only. Enterprise orders, enrollment, placement and the Ipnops queue remain separate.
 
 Run `python3 quorum.py ./furcate-hosted /path/to/etcd` on an isolated development machine with etcdctl next to etcd. The test starts three temporary loopback replicas and two controllers, stops a controller and the elected leader, checks workers and minority refusal, then restores quorum and verifies recovery. It never connects to a configured production cluster.
+
+## Read-only monitoring
+
+Set an optional `observer_token_file` alongside the gateway's `token_file` and another on each controller principal with role `agent` that needs a dashboard. Generate independent random credentials using the same file rules as for primary keys. Never share them between roles, gateways or tenants. Reload every replica after rotation. Keep the primary files off dashboards. Omit the observer setting to disable access.
+
+The gateway observer may read capabilities, model aliases, capacity and job status for its trust domain. A controller observer sees only its agent's progress, placement, receipt outcomes and completed totals. It cannot read prompts, values, generated text, receipt authenticators or logs. Neither observer can submit work, cancel, approve or use inference. A successful observer read sets the response header `X-Furcate-Access: observe`. A dashboard must reject data without this marker. Preserve it across the authenticated tunnel.
+
+To put text workers behind an inference policy proxy, point each worker's gateway at the proxy on numeric loopback. Provision each worker with its own proxy key. Give only the proxy the gateway's primary key and isolate the gateway listener from worker accounts. Keep settlement credentials outside worker and dashboard traffic.

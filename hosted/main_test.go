@@ -160,3 +160,33 @@ func TestTenzroDiscoveryAndTranslation(t *testing.T) {
 		})
 	}
 }
+
+func TestObserverCannotInferOrSubmitJobs(t *testing.T) {
+	c := config(t, "http://127.0.0.1:9888")
+	c.ObserverFile = c.TokenFile
+	if _, err := newPool(c); err == nil {
+		t.Fatal("duplicate key")
+	}
+	c.ObserverFile = filepath.Join(t.TempDir(), "viewer")
+	key := "viewer" + secret
+	if e := os.WriteFile(c.ObserverFile, []byte(key), 0600); e != nil {
+		t.Fatal(e)
+	}
+	p, e := newPool(c)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, path := range []string{chat, "/v1/jobs/test", "/v1/jobs/test/id/cancel", "/v1/capabilities"} {
+		method := "POST"
+		if path == "/v1/capabilities" {
+			method = "GET"
+		}
+		r := httptest.NewRequest(method, path, nil)
+		r.Header.Set("Authorization", "Bearer "+key)
+		w := httptest.NewRecorder()
+		p.ServeHTTP(w, r)
+		if method == "POST" && w.Code != 403 || method == "GET" && (w.Code != 200 || w.Header().Get("X-Furcate-Access") != "observe") {
+			t.Fatal(path, w.Code)
+		}
+	}
+}

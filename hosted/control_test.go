@@ -32,7 +32,15 @@ func setup(t *testing.T) *lab {
 		if e := os.WriteFile(file, []byte(l.keys[name]), 0600); e != nil {
 			t.Fatal(e)
 		}
-		cfg.Principals = append(cfg.Principals, principal{Name: name, Role: role, TokenFile: file, Skills: []string{"probe", "restore", "infer", "sum"}, Targets: []string{"app", "model"}})
+		observer := ""
+		if role == "agent" {
+			observer = filepath.Join(dir, "observer")
+			l.keys["observer"] = "observe" + secret
+			if e := os.WriteFile(observer, []byte(l.keys["observer"]), 0600); e != nil {
+				t.Fatal(e)
+			}
+		}
+		cfg.Principals = append(cfg.Principals, principal{ObserverFile: observer, Name: name, Role: role, TokenFile: file, Skills: []string{"probe", "restore", "infer", "sum"}, Targets: []string{"app", "model"}})
 	}
 	l.open(cfg)
 	t.Cleanup(func() { l.c.store.close() })
@@ -267,4 +275,27 @@ func TestBudgetAndConfirmation(t *testing.T) {
 	l.call("author", "tasks", b, 429, nil)
 	l.now = 201
 	l.call("author", "tasks", b, 429, nil)
+}
+
+func TestObserverCannotDispatchCancelOrReadPayload(t *testing.T) {
+	l := setup(t)
+	b := plan{ID: "private", Kind: "infer", Target: "model", Prompts: []string{"private question"}, Deadline: 200, Agents: []string{"a"}}
+	l.call("observer", "tasks", b, 403, nil)
+	l.call("author", "tasks", b, 201, nil)
+	l.call("observer", "tasks/private/cancel", true, 403, nil)
+	l.call("observer", "tasks/private/approve", true, 403, nil)
+	l.call("observer", "claim", true, 403, nil)
+	response := l.request("observer", "tasks/private", nil)
+	if response.Code != 200 || response.Header().Get("X-Furcate-Access") != "observe" || strings.Contains(response.Body.String(), "private question") {
+		t.Fatal("incorrect observer view")
+	}
+	full := &task{Author: "other", Plan: b, Shards: []shard{{Receipt: &receipt{Text: "private answer", MAC: "private mac", Outcome: "ok"}}}}
+	code, _, _ := l.c.act(snapshot{Jobs: map[string]*task{b.ID: full}}, principal{Name: "author", Role: "observer"}, "/v1/tasks/private", "GET", nil, 100)
+	if code != 404 {
+		t.Fatal("another author's task visible")
+	}
+	view, _ := json.Marshal(progress(full))
+	if bytes.Contains(view, []byte("private ")) || !bytes.Contains(view, []byte("outcome")) {
+		t.Fatal("sensitive receipt")
+	}
 }
