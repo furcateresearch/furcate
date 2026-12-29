@@ -74,7 +74,11 @@ func waitService(parent context.Context, s windows.Handle, want svc.State) error
 		if state == want {
 			return nil
 		}
-		if state != svc.StartPending && state != svc.StopPending {
+		// ControlService may return while the handler still reports Running.
+		// Wait within the fixed transition deadline for it to acknowledge Stop.
+		stopping := want == svc.Stopped && (state == svc.Running || state == svc.StopPending)
+		starting := want == svc.Running && state == svc.StartPending
+		if !starting && !stopping {
 			return errors.New("unexpected service state")
 		}
 		select {
