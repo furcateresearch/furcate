@@ -462,9 +462,9 @@ pub fn frame(op: u8, payload: &[u8]) -> Vec<u8> {
 
 fn open_pty() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let (mut m, mut s) = (-1, -1);
-    let ws = libc::winsize { ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
+    let mut ws = libc::winsize { ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
     // SAFETY: openpty writes two descriptors; the winsize outlives the call.
-    let rc = unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), &ws) };
+    let rc = unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -496,7 +496,7 @@ fn terminal(mut ws: TcpStream, args: Vec<String>) {
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         cmd.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())

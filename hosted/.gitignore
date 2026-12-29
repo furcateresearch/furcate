@@ -1,0 +1,9 @@
+/dist/
+/furcate-hosted
+/furcate-hosted*.exe
+/*.token
+/worker.json
+/*.key
+/*.db
+/controller.json
+/furcate-hosted-*

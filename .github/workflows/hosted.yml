@@ -1,0 +1,37 @@
+name: Hosted gateway
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ['hosted/**', '.github/workflows/hosted.yml']
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: hosted
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: hosted/go.mod
+          cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: go vet ./... && go test ./...
+      - run: |
+          binary="furcate-hosted-$(go env GOOS)-$(go env GOARCH)$(go env GOEXE)"
+          go build -trimpath -buildvcs=false -o "$binary" .
+          python smoke.py "./$binary"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hosted-${{ matrix.os }}
+          path: hosted/furcate-hosted-*
+          if-no-files-found: error
