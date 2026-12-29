@@ -55,6 +55,8 @@ use serde::{Deserialize, Serialize};
 
 pub mod local;
 pub mod order;
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+pub mod peer;
 pub mod sshcert;
 pub mod token;
 pub mod trust;

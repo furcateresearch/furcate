@@ -1,0 +1,478 @@
+// Furcate hosted inference worker. No administrative privileges, inbound shell,
+// filesystem tools, remote job scripts or implicit external model endpoints.
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+const chat = "/v1/chat/completions"
+const limit = 2 << 20
+
+type Backend struct {
+	JobCancel       bool              `json:"allow_job_cancel"`
+	SettlementRoute string            `json:"settlement_route"`
+	CLI             string            `json:"tenzro_cli"`
+	JobRoute        string            `json:"job_route"`
+	JobTimeout      int               `json:"max_job_seconds"`
+	TenzroModels    map[string]string `json:"tenzro_models"`
+	IpnopsModels    map[string]string `json:"ipnops_models"`
+	PoolID          string            `json:"ipnops_pool"`
+	Kinds           []string          `json:"kinds"`
+	Inventory       bool              `json:"worker_inventory"`
+	TenzroModel     string            `json:"tenzro_model"`
+	Auth            string            `json:"auth"`
+	URL             string            `json:"url"`
+	TokenFile       string            `json:"token_file"`
+	Slots           int               `json:"slots"`
+}
+type Config struct {
+	Listen    string    `json:"listen"`
+	TokenFile string    `json:"token_file"`
+	Model     string    `json:"model"`
+	Backends  []Backend `json:"backends"`
+}
+type worker struct {
+	jobCancel                      bool
+	settlementRoute                string
+	cli                            string
+	jobRoute                       string
+	jobTimeout                     int
+	auth, origin, provider, poolID string
+	inventory                      bool
+	kinds                          []string
+	bindings                       map[string]binding
+	endpoint, token                string
+	slots, busy                    int
+	retryAfter                     time.Time
+}
+type pool struct {
+	mu           sync.Mutex
+	nodes        []*worker
+	aliases      []string
+	next         int
+	model, token string
+	client       *http.Client
+}
+
+func loopback(addr string) bool {
+	h, _, e := net.SplitHostPort(addr)
+	return e == nil && net.ParseIP(h).IsLoopback()
+}
+func token(path string) (string, error) {
+	b, e := os.ReadFile(path)
+	if e != nil {
+		return "", e
+	}
+	s := strings.TrimSpace(string(b))
+	if len(s) < 32 || strings.ContainsAny(s, " \r\n\t") {
+		return "", errors.New("expected a token of at least 32 characters without whitespace")
+	}
+	return s, nil
+}
+func newPool(c Config) (*pool, error) {
+	if !loopback(c.Listen) || c.Model == "" || len(c.Backends) == 0 {
+		return nil, errors.New("require a loopback listen address, a model and at least one backend")
+	}
+	key, e := token(c.TokenFile)
+	if e != nil {
+		return nil, e
+	}
+	p := &pool{model: c.Model, token: key, client: &http.Client{Timeout: 17 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: 8}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	seen := map[string]bool{}
+	routes := map[string]bool{}
+	for _, b := range c.Backends {
+		u, e := url.Parse(b.URL)
+		if e != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || b.Slots < 1 || b.Slots > 64 || seen[u.Host] || u.Host == c.Listen {
+			return nil, errors.New("invalid or duplicate backend or slots outside 1..64")
+		}
+		local := loopback(u.Host)
+		if u.Scheme != "https" && !(local && u.Scheme == "http") {
+			return nil, errors.New("remote backends require HTTPS")
+		}
+		w := &worker{endpoint: u.Scheme + "://" + u.Host + chat, slots: b.Slots}
+		if b.TokenFile != "" {
+			w.token, e = token(b.TokenFile)
+			if e != nil {
+				return nil, e
+			}
+		} else if !local {
+			return nil, errors.New("remote backend requires a token")
+		}
+		switch b.Auth {
+		case "", "bearer":
+		case "tenzro-session":
+			if !local || !filepath.IsAbs(b.CLI) || w.token != "" || (b.TenzroModel == "" && len(b.TenzroModels) == 0) {
+				return nil, errors.New("tenzro-session needs a loopback model server, an absolute CLI path and no token file")
+			}
+			w.cli = b.CLI
+		case "tenzro-key":
+			if (b.TenzroModel == "" && len(b.TenzroModels) == 0) || w.token == "" {
+				return nil, errors.New("tenzro-key requires tenzro_model and token_file")
+			}
+		default:
+			return nil, errors.New("unknown backend auth")
+		}
+		if w.token == key {
+			return nil, errors.New("upstream and worker credentials must be distinct")
+		}
+		w.auth = b.Auth
+		w.origin = u.Scheme + "://" + u.Host
+		w.bindings = map[string]binding{}
+		w.provider = "openai"
+		if b.TenzroModel != "" {
+			if len(b.TenzroModels) > 0 {
+				return nil, errors.New("choose tenzro_model or tenzro_models")
+			}
+			b.TenzroModels = map[string]string{c.Model: b.TenzroModel}
+		}
+		targets := b.TenzroModels
+		if len(b.IpnopsModels) > 0 || b.PoolID != "" {
+			if len(targets) > 0 || w.token == "" {
+				return nil, errors.New("Ipnops requires a distinct bearer backend")
+			}
+			if b.PoolID != "" && (!identifier.MatchString(b.PoolID) || len(b.Kinds) == 0) {
+				return nil, errors.New("Ipnops pool requires an id and allowed kinds")
+			}
+			w.provider = "ipnops"
+			targets = b.IpnopsModels
+			w.poolID, w.kinds, w.inventory = b.PoolID, b.Kinds, b.Inventory
+		} else if len(targets) > 0 {
+			w.provider = "tenzro"
+		}
+		if b.SettlementRoute != "" {
+			if w.provider != "tenzro" || !identifier.MatchString(b.SettlementRoute) || slices.ContainsFunc(p.nodes, func(x *worker) bool { return x.settlementRoute == b.SettlementRoute }) {
+				return nil, errors.New("require unique Tenzro settlement routes")
+			}
+			w.settlementRoute = b.SettlementRoute
+		}
+		if len(targets) > 0 {
+			if err := w.discover(p.client, targets); err != nil {
+				return nil, err
+			}
+		} else if w.provider == "openai" {
+			w.bindings[c.Model] = binding{ID: c.Model}
+		}
+		for alias := range w.bindings {
+			if !slices.Contains(p.aliases, alias) {
+				p.aliases = append(p.aliases, alias)
+			}
+		}
+		if b.JobCancel && b.JobRoute == "" {
+			return nil, errors.New("cancellation requires job route")
+		}
+		if b.JobRoute != "" {
+			w.jobCancel = b.JobCancel
+			if b.PoolID == "" || b.PoolID == "ipnops" || !identifier.MatchString(b.JobRoute) || routes[b.JobRoute] || b.JobTimeout < 1 {
+				return nil, errors.New("job forwarding requires a unique route, private pool and positive time limit")
+			}
+			w.jobRoute, w.jobTimeout = b.JobRoute, b.JobTimeout
+			routes[b.JobRoute] = true
+		}
+		seen[u.Host] = true
+		p.nodes = append(p.nodes, w)
+	}
+	slices.Sort(p.aliases)
+	return p, nil
+}
+
+// Reserve under the same lock as selection. Rotate ties and respect different
+// worker capacities. A failed request is never replayed to another machine.
+func (p *pool) acquire(now time.Time, alias string, tokens int) *worker {
+	return p.reserve(now, alias, tokens, "")
+}
+func (p *pool) reserve(now time.Time, alias string, tokens int, route string) *worker {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var best *worker
+	idx := 0
+	for i := range p.nodes {
+		j := (i + p.next) % len(p.nodes)
+		w := p.nodes[j]
+		if route != "" && w.settlementRoute != route {
+			continue
+		}
+		b, ok := w.bindings[alias]
+		if !ok || (b.Limit > 0 && tokens > b.Limit) {
+			continue
+		}
+		if w.busy >= w.slots || now.Before(w.retryAfter) {
+			continue
+		}
+		if best == nil || w.busy*best.slots < best.busy*w.slots {
+			best = w
+			idx = j
+		}
+	}
+	if best != nil {
+		best.busy++
+		p.next = (idx + 1) % len(p.nodes)
+	}
+	return best
+}
+func (p *pool) release(w *worker, failed bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	w.busy--
+	if failed {
+		w.retryAfter = time.Now().Add(10 * time.Second)
+	}
+}
+func fail(w http.ResponseWriter, status int, msg string) {
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": msg}})
+}
+func (p *pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+p.token)) != 1 {
+		fail(w, 401, "unauthorized")
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/v1/jobs/") {
+		p.job(w, r)
+		return
+	}
+	if r.Method == "GET" && r.URL.Path == "/v1/compute" {
+		json.NewEncoder(w).Encode(map[string]any{"providers": p.capacity(r.Context())})
+		return
+	}
+	if r.Method == "GET" && r.URL.Path == "/v1/models" {
+		models := []map[string]string{}
+		for _, alias := range p.aliases {
+			models = append(models, map[string]string{"id": alias, "object": "model", "owned_by": "furcate"})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": models})
+		return
+	}
+	if r.Method == "GET" && r.URL.Path == "/v1/capabilities" {
+		p.mu.Lock()
+		total, free := 0, 0
+		for _, n := range p.nodes {
+			if len(n.bindings) == 0 {
+				continue
+			}
+			total += n.slots
+			if !time.Now().Before(n.retryAfter) {
+				free += n.slots - n.busy
+			}
+		}
+		p.mu.Unlock()
+		json.NewEncoder(w).Encode(map[string]any{"os": runtime.GOOS, "arch": runtime.GOARCH, "models": p.aliases, "slots": total, "available_slots": free, "operations": []string{chat}, "host_control": false})
+		return
+	}
+	if r.Method != "POST" || r.URL.Path != chat {
+		fail(w, 404, "unsupported operation")
+		return
+	}
+	data, e := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if e != nil {
+		fail(w, 413, "invalid or oversized request")
+		return
+	}
+	var q completionRequest
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&q) != nil || dec.Decode(new(any)) != io.EOF || !q.normalize() || !slices.Contains(p.aliases, q.Model) || len(q.Messages) == 0 || q.Stream || q.Max <= 0 || q.Max > 4096 {
+		fail(w, 400, "expected a bounded non-streaming advisor request for the configured model")
+		return
+	}
+	for _, m := range q.Messages {
+		if (m.Role != "user" && m.Role != "assistant" && m.Role != "system") || m.Content == "" {
+			fail(w, 400, "expected text messages")
+			return
+		}
+	}
+	route := ""
+	if q.Settlement != nil {
+		if !q.Settlement.valid() {
+			fail(w, 400, "invalid payment or voucher")
+			return
+		}
+		route = q.Settlement.Route
+	}
+	if !slices.ContainsFunc(p.nodes, func(w *worker) bool {
+		b, ok := w.bindings[q.Model]
+		return (route == "" || route == w.settlementRoute) && ok && (b.Limit <= 0 || q.Max <= b.Limit)
+	}) {
+		fail(w, 400, "route unavailable or model output limit exceeded")
+		return
+	}
+	n := p.reserve(time.Now(), q.Model, q.Max, route)
+	if n == nil {
+		w.Header().Set("Retry-After", "1")
+		fail(w, 503, "no worker slot available")
+		return
+	}
+	failed := false
+	defer func() { p.release(n, failed) }()
+	// Re-encode validated fields. Never forward caller headers, credentials or URLs.
+	alias := q.Model
+	q.Model = n.bindings[q.Model].ID
+	var body []byte
+	endpoint := n.endpoint
+	if q.Settlement != nil {
+		var ok bool
+		body, ok = q.paidBody()
+		if !ok {
+			fail(w, 400, "use a single leading system message and at least one chat message")
+			return
+		}
+		endpoint = n.origin + "/"
+	} else {
+		body, _ = json.Marshal(q)
+	}
+	req, e := http.NewRequestWithContext(r.Context(), "POST", endpoint, bytes.NewReader(body))
+	if e != nil {
+		fail(w, 500, "invalid backend")
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if q.Settlement != nil && n.auth == "tenzro-session" {
+		e = n.proof(req)
+	} else {
+		e = n.authorize(req)
+	}
+	if e != nil {
+		fail(w, 502, "local model identity unavailable")
+		return
+	}
+	hc := *p.client
+	hc.Timeout = 80 * time.Second
+	resp, e := hc.Do(req)
+	if e != nil {
+		failed = r.Context().Err() == nil
+		fail(w, 502, "backend unavailable")
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == 401 || resp.StatusCode == 403 {
+		failed = true
+		fail(w, 502, "model server requires an authorized upstream identity")
+		return
+	}
+	if resp.StatusCode != 200 {
+		failed = resp.StatusCode >= 500 || resp.StatusCode == 429
+		fail(w, 502, "backend refused request")
+		return
+	}
+	reply, e := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if q.Settlement != nil && e == nil && len(reply) <= limit {
+		q.Settlement.respond(w, reply, alias)
+		return
+	}
+	var v struct {
+		Choices []struct{ Message struct{ Content string } }
+	}
+	if e != nil || len(reply) > limit || json.Unmarshal(reply, &v) != nil || len(v.Choices) == 0 || v.Choices[0].Message.Content == "" {
+		failed = true
+		fail(w, 502, "invalid backend completion")
+		return
+	}
+	// Only return the advisor text, never private provider metadata or tool calls.
+	completion(w, alias, v.Choices[0].Message.Content, nil)
+}
+func main() {
+	path := flag.String("config", "", "operator JSON file")
+	info := flag.Bool("info", false, "show build target and role")
+	check := flag.Bool("check", false, "validate configuration and resolve Tenzro catalog IDs without serving")
+	control := flag.String("controller", "", "task controller configuration")
+	execute := flag.String("worker", "", "task worker configuration")
+	flag.Parse()
+	if *control != "" || *execute != "" {
+		if *path != "" || (*control != "" && *execute != "") {
+			log.Fatal("choose one role")
+		}
+		if *control != "" {
+			var cfg controlConfig
+			readRole(*control, &cfg)
+			controller, err := newController(cfg)
+			if err != nil {
+				log.Fatal(err)
+			}
+			defer controller.store.close()
+			serve(cfg.Listen, controller)
+		} else {
+			var cfg executorConfig
+			readRole(*execute, &cfg)
+			ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+			defer cancel()
+			if e := cfg.run(ctx); e != nil {
+				log.Fatal(e)
+			}
+		}
+		return
+	}
+	if *info {
+		fmt.Println("furcate-hosted", runtime.GOOS, runtime.GOARCH, "advisor")
+		return
+	}
+	f, e := os.Open(*path)
+	if e != nil {
+		log.Fatal(e)
+	}
+	defer f.Close()
+	var cfg Config
+	d := json.NewDecoder(f)
+	d.DisallowUnknownFields()
+	if d.Decode(&cfg) != nil || d.Decode(new(any)) != io.EOF {
+		log.Fatal("invalid configuration")
+	}
+	p, e := newPool(cfg)
+	if e != nil {
+		log.Fatal(e)
+	}
+	if *check {
+		for i, node := range p.nodes {
+			for _, alias := range p.aliases {
+				if b, ok := node.bindings[alias]; ok {
+					fmt.Printf("backend=%d provider=%s alias=%q max_output_tokens=%d slots=%d upstream_credential=%t\n", i, node.provider, alias, b.Limit, node.slots, node.token != "" || node.cli != "")
+				}
+			}
+		}
+		return
+	}
+	serve(cfg.Listen, p)
+}
+func readRole(path string, v any) {
+	raw, e := os.ReadFile(path)
+	if e != nil || !decode(raw, v) {
+		log.Fatal("invalid role configuration")
+	}
+}
+func serve(addr string, h http.Handler) {
+	srv := &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 6 * time.Second, WriteTimeout: 95 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	done := make(chan struct{})
+	go func() {
+		<-ctx.Done()
+		c, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		srv.Shutdown(c)
+		close(done)
+	}()
+	if e := srv.ListenAndServe(); !errors.Is(e, http.ErrServerClosed) {
+		log.Fatal(e)
+	}
+	<-done
+}
