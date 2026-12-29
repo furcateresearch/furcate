@@ -66,21 +66,7 @@ fn listen(path: &Path) -> std::io::Result<UnixListener> {
 
 /// The uid of the process on the other end of `s`.
 pub fn peer_uid(s: &UnixStream) -> Option<u32> {
-    use std::os::fd::AsRawFd as _;
-    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: getsockopt writes at most `len` bytes into `cred`, which is a
-    // ucred of exactly that size.
-    let rc = unsafe {
-        libc::getsockopt(
-            s.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            &mut cred as *mut libc::ucred as *mut libc::c_void,
-            &mut len,
-        )
-    };
-    (rc == 0).then_some(cred.uid)
+    furcate_authn::peer::credentials(s).ok().map(|peer| peer.uid)
 }
 
 fn serve(listener: UnixListener, commit: &dyn Fn(&str, &str, &str) -> (String, u64)) {

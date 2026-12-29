@@ -452,11 +452,16 @@ fn run() -> Result<()> {
         ["chat"] => chat::converse(&site_addr()),
         ["act", key, id] => act::act(key, &site_addr(), id, false),
         ["act", key, id, "--yes"] => act::act(key, &site_addr(), id, true),
+        #[cfg(not(target_os = "linux"))]
+        ["ssh-session", ..] => anyhow::bail!("ssh-session requires Linux for PTY recording"),
+        #[cfg(target_os = "linux")]
         ["ssh-session", "serve"] => furcate_session::ssh::serve(furcate_session::ssh::Config::standard())
             .map_err(|e| anyhow::anyhow!(e)),
+        #[cfg(target_os = "linux")]
         ["ssh-session", "web", rest @ ..] => {
             std::process::exit(furcate_session::ssh::client_web(rest, &furcate_session::ssh::Config::standard()))
         }
+        #[cfg(target_os = "linux")]
         ["ssh-session", rest @ ..] => {
             std::process::exit(furcate_session::ssh::client(rest, &furcate_session::ssh::Config::standard()))
         }

@@ -73,11 +73,15 @@ Status is updated as each piece is proven on hardware.
 
 ## Supported platforms
 
-Furcate runs on macOS, Windows and Linux. Furcate OS runs on x86, Arm and embedded hardware. Furcate OS is Linux-based.
+The standalone OS is Linux-based. The [hosted gateway, controller and worker](hosted/README.md) runs alongside an existing operating system. See also the [standalone development VM](os/vm/README.md).
 
 | Layer | Platform | Status |
 |---|---|---|
-| Software | macOS, Windows and Linux hosts | Supported |
+| Hosted gateway, controller and worker | macOS and Linux | ARM64 smoke-tested. Linux x86-64 smoke-tested on CI. macOS x86-64 cross-built |
+| Hosted gateway, controller and worker | Windows | x86-64 gateway, controller and worker smoke-tested on Windows CI. ARM64 cross-built |
+| Node daemon and CLI | Linux | Native node. Hardware features depend on host enrollment |
+| Node daemon and CLI | macOS | Development build. Linux SSH session recording unavailable |
+| Node daemon and CLI | Windows | No native full node in this release |
 | Software | Furcate OS, Linux-based | Supported |
 | Hardware | Servers and workstations: Dell, HPE, Cisco, Fujitsu | Supported |
 | Hardware | Accelerator hosts: NVIDIA | Supported |
