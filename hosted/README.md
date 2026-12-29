@@ -2,11 +2,24 @@
 
 Run as a regular user on an existing computer. Use one binary for three separate roles. The gateway routes inference and private compute. A controller assigns typed work and keeps the ledger. A worker runs approved tasks, including local service recovery when explicitly configured. The gateway alone has no host control. None of the roles runs caller-supplied shell commands, loads model weights or splits tensors across machines. Existing Tenzro servers can stay on their own machines.
 
+## Which process belongs where?
+
+| Role | Start with | Credential boundary |
+|---|---|---|
+| Gateway | `furcate-hosted -config gateway.json` | Keeps provider credentials. Place one per trust domain near the model or behind an authenticated tunnel. |
+| Controller | `furcate-hosted -controller controller.json` | Holds the task ledger and principal keys. Separate the agent, worker and reviewer roles. |
+| Worker | `furcate-hosted -worker east.json` | Receives its own worker key and only the local permissions required for its tasks. |
+| Monitor | [Observer credential](#read-only-monitoring) | Reads capacity or one agent's progress without permission to run work. |
+
+For a first run, [build and test](#build-and-test) on one machine. For a Spark already running Tenzro, keep that installation and start the gateway against its existing endpoint. Add a worker only if the Spark should accept tasks. Use numeric loopback at each end of an authenticated tunnel when the controller and worker are on different machines. Each worker needs its own local controller address.
+
+Use [fast or reasoning mode](#fast-and-reasoning-modes) for inference and [Tenzro settlement](#tenzro-settlement) only with an authorized payer. Use the same channel and route for a session. An uncertain outcome requires reconciliation before resubmission.
+
 ## Connect a local Tenzro server
 
 Create two separate credentials. Store a randomly generated bridge token in an owner-only file and provision an authorized Tenzro identity through your normal operator process. Do not copy tokens into JSON or command lines. On Linux or macOS you can generate the bridge token with `(umask 077; openssl rand -hex 32 > bridge.token)` in a new private directory. On Windows use the same file format under your user profile with permissions restricted to your account.
 
-Save this as `worker.json`. File paths are relative to the process working directory. Use an existing upstream key file or an authorized bearer token. Both token files must contain at least 32 non-whitespace characters.
+Save this as `gateway.json`. File paths are relative to the process working directory. Use an existing upstream key file or an authorized bearer token. Both token files must contain at least 32 non-whitespace characters.
 
 ```json
 {
@@ -27,18 +40,40 @@ Save this as `worker.json`. File paths are relative to the process working direc
 
 * `auth` selects `tenzro-key` (X-Tenzro-Api-Key) or `bearer` (Authorization). For an existing local DPoP sign-in, use `"auth":"tenzro-session"`, specify `"tenzro_cli"` as the absolute path of a trusted CLI and remove the backend token_file. The gateway reads the current user's ~/.tenzro/config.json and asks that CLI for a fresh proof for each inference request. The unexpired session must be bound to the exact loopback origin. Keep the identity and CLI on the model machine. Tunnel the gateway port to a remote caller. Sign in or renew separately.
 * `tenzro_model` selects an exact model_id or record id. Only online text input/output models match. Ambiguity stops startup. The server-specific id is sent upstream. To use a standard OpenAI-compatible endpoint, omit tenzro_model and use a model name the server accepts.
-* Check the configuration with `furcate-hosted -config worker.json -check`. One GET /v1/models per Tenzro backend resolves its model at startup. This verifies discovery only. Restart after catalog or token changes. Do not interpret discovery as permission to infer.
-* Start with `furcate-hosted -config worker.json`. Set FURCATE_ADVISOR_ADDR=127.0.0.1:17865, FURCATE_ADVISOR_MODEL=local and FURCATE_ADVISOR_TOKEN_FILE to the absolute path of bridge.token for the Enterprise site process. The advisor sends telemetry in prompts, so add only endpoints approved for those data.
+* Check the configuration with `furcate-hosted -config gateway.json -check`. One GET /v1/models per Tenzro backend resolves its model at startup. This verifies discovery only. Restart after catalog or token changes. Do not interpret discovery as permission to infer.
+* Start with `furcate-hosted -config gateway.json`. Set FURCATE_ADVISOR_ADDR=127.0.0.1:17865, FURCATE_ADVISOR_MODEL=local and FURCATE_ADVISOR_TOKEN_FILE to the absolute path of bridge.token for the Enterprise site process. The advisor sends telemetry in prompts, so add only endpoints approved for those data.
 
 ## Use the LAN
 
 Place the bridge on the caller's machine. Add backend entries for the same model with HTTPS origins, trusted certificates and per-server tokens. For a loopback-only Tenzro service, use an authorized SSH tunnel, for example `ssh -N -L 127.0.0.1:18545:127.0.0.1:8545 user@host`, then configure http://127.0.0.1:18545. Connections to non-loopback HTTP destinations are refused. No automatic LAN discovery, background polling, proxy inheritance, redirects or cross-backend replay.
 
-All local requests require the bridge bearer token. GET /v1/models lists the alias. GET /v1/capabilities shows architecture and available slots, which describe local scheduling capacity, not GPU health. POST /v1/chat/completions supports text messages, max_tokens from 1 to 4096 within the upstream limit, temperature, stream=false and chat_template_kwargs.enable_thinking. Requests and replies are capped at 2 MiB. A full pool returns 503. A failed upstream returns 502. Transport, quota, identity, malformed reply and server failures cool down the affected worker for 10 seconds. Other workers can handle subsequent requests.
+Authenticate each local request with the appropriate gateway bearer. See [read-only monitoring](#read-only-monitoring) for dashboard access. GET /v1/models lists the alias. GET /v1/capabilities shows architecture and available slots, which describe local scheduling capacity, not GPU health. POST /v1/chat/completions supports text messages, max_tokens from 1 to 4096 within the upstream limit, temperature, stream=false and chat_template_kwargs.enable_thinking. Requests and replies are capped at 2 MiB. A full pool returns 503. A failed upstream returns 502. Transport, quota, identity, malformed reply and server failures cool down the affected worker for 10 seconds. Other workers can handle subsequent requests.
 
 ## Build and test
 
-Use Go 1.23 or later. Run `go test -race ./...`, `go vet ./...`, and `go build -o furcate-hosted .` (add .exe on Windows). Run `python3 smoke.py ./furcate-hosted` to test the binary with two temporary loopback replicas. It also starts a local controller and two workers, verifies both owners and the reduction, then stops the temporary processes. Run `./build.sh` from this directory on macOS with shasum installed to build six unsigned targets under dist with checksums.
+From the `hosted` directory, use Go 1.23 or later and Python 3. The smoke test starts temporary loopback replicas, a controller and two workers, checks that both workers contributed, then stops the processes. It needs no model account or wallet.
+
+**Linux and macOS**
+
+```sh
+go test ./...
+go vet ./...
+go build -o furcate-hosted .
+python3 smoke.py ./furcate-hosted
+```
+
+**Windows PowerShell**
+
+```powershell
+go test ./...
+go vet ./...
+go build -o furcate-hosted.exe .
+py -3 smoke.py .\furcate-hosted.exe
+```
+
+Look for `PASS controller and two workers`. If Python is installed without the Windows launcher, use `python` in place of `py -3`. In subsequent commands, invoke the local binary as `./furcate-hosted` or `.\furcate-hosted.exe` unless it is on PATH.
+
+Run `go test -race ./...` on a supported development host. On a Mac with shasum installed, `sh build.sh` builds unsigned amd64 and arm64 binaries for all three systems. Run `(cd dist && shasum -a 256 -c SHA256SUMS)` to check the output against the local manifest.
 
 ## Private Tenzro and Ipnops routing
 
@@ -78,7 +113,7 @@ GET /v1/models lists approved aliases. Configure the same alias only on intercha
 
 ## Optional Ipnops jobs
 
-Disabled by default. To allow private job forwarding add "job_route":"studio" and "max_job_seconds":60 to a backend with an explicit private pool and approved kinds. Every gateway bearer can then request work under the configured identity. Enforce scope and budget upstream too.
+Job submission is disabled by default. Add `"job_route":"studio"` and `"max_job_seconds":60` to an Ipnops backend with an explicit private pool and approved kinds. A primary gateway credential can request work under the configured upstream identity. An observer credential permits job status reads only. Enforce scope and budget upstream too.
 
 POST /v1/jobs/studio accepts kind, idempotency_key, max_seconds, params and inputs. Use a unique key across the upstream account, 1–100 letters, digits, underscores or hyphens. Ipnops validates job parameters and machine eligibility. On ambiguous failure check upstream before reusing the same key. No automatic retries. GET /v1/jobs/studio/{id} returns job state. To authorize cancellation separately set `"allow_job_cancel":true`. POST /v1/jobs/studio/{id}/cancel checks the current pool, kind and id first. Any caller with the gateway key can then cancel matching jobs, including those submitted elsewhere under that account. Results remain at Ipnops. This uses the Ipnops queue independently of the Enterprise job book.
 

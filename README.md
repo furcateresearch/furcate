@@ -1,8 +1,19 @@
 # Furcate
 
-Furcate is an operating system for running your own AI on your own machines. One headless Linux system runs on every machine a site contains, from a rack server to a single-board computer, and microcontroller-class leaves attach to it for sensing and actuation. It is operated from a browser or a tablet on the local network, with no cloud in the path and nothing that phones home to run.
+Furcate is an open-source operating system for running a private AI fleet or neocloud. Install the Linux system on dedicated machines, or run the hosted gateway, controller and workers on computers you already use. Local workloads can run without a cloud account.
 
-This repository is the open Furcate: Apache-2.0, complete for anyone running their own machines. A home lab, a maker with a few boards on a desk, a lab with a handful of machines and some sensors: all of it runs on what is here, with nothing to buy and nothing to register.
+This repository contains the Apache-2.0 edition. A site can range from a single computer to a rack of servers with small devices attached for sensing and actuation.
+
+## Choose a deployment
+
+| Starting point | First step | What to verify |
+|---|---|---|
+| Existing Mac, Windows PC or Linux host | [Build and test the hosted runtime](hosted/README.md#build-and-test) | Two temporary workers complete a reduction on loopback. |
+| Machine already serving models, including a Linux Spark | [Configure the gateway](hosted/README.md#connect-a-local-tenzro-server) | Model aliases resolve against the intended provider. The existing OS and model service stay in place. |
+| Private model and compute network | [Map Tenzro and Ipnops](hosted/README.md#private-tenzro-and-ipnops-routing), then [connect workers](hosted/README.md#coordinate-agents) | Review available capacity and verify the owner and result of each shard. |
+| Fresh Linux VM | [Build a NoCloud seed](os/vm/README.md) | Verify first boot and enrol the node before starting the daemon. |
+
+Hosted processes run as ordinary users. They can route inference, split supported tasks between workers, check health and recover explicitly configured services. The full node and its hardware identity have separate platform requirements. See [supported platforms](#supported-platforms) before choosing a build.
 
 ## Local AI, end to end
 
@@ -73,7 +84,7 @@ Status is updated as each piece is proven on hardware.
 
 ## Supported platforms
 
-The standalone OS is Linux-based. The [hosted gateway, controller and worker](hosted/README.md) runs alongside an existing operating system. See also the [standalone development VM](os/vm/README.md).
+The standalone OS is Linux-based. The [hosted gateway, controller and worker](hosted/README.md) run alongside an existing operating system. See also the [standalone development VM](os/vm/README.md).
 
 | Layer | Platform | Status |
 |---|---|---|
