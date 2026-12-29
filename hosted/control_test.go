@@ -299,3 +299,32 @@ func TestObserverCannotDispatchCancelOrReadPayload(t *testing.T) {
 		t.Fatal("sensitive receipt")
 	}
 }
+
+func TestRevocationBeforeConfirmation(t *testing.T) {
+	for _, name := range []string{"review", "author", "a"} {
+		t.Run(name, func(t *testing.T) {
+			l := setup(t)
+			b := plan{ID: "check", Kind: "probe", Agents: []string{"a"}, Target: "app", Deadline: 400}
+			l.call("author", "tasks", b, 201, nil)
+			a := l.claim("a")
+			l.call("a", "receipt", l.report(a, "failed"), 200, nil)
+			b.ID, b.Kind, b.After, b.OnProbeFailure = "recover", "restore", "check", true
+			l.call("author", "tasks", b, 201, nil)
+			l.call("review", "tasks/recover/approve", true, 200, nil)
+			a = l.claim("a")
+			for _, p := range l.c.cfg.Principals {
+				if p.Name == name {
+					if err := os.Remove(p.TokenFile); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			expected := 409
+			if name == "a" {
+				expected = 401
+			}
+			l.call("a", "confirm", a, expected, nil)
+			l.call(name, "tasks/recover", nil, 401, nil)
+		})
+	}
+}

@@ -29,6 +29,8 @@ const chat = "/v1/chat/completions"
 const limit = 2 << 20
 
 type Backend struct {
+	MachineID       string            `json:"machine_id,omitempty"`
+	MachineSlots    int               `json:"machine_slots,omitempty"`
 	JobCancel       bool              `json:"allow_job_cancel"`
 	SettlementRoute string            `json:"settlement_route"`
 	CLI             string            `json:"tenzro_cli"`
@@ -46,6 +48,8 @@ type Backend struct {
 	Slots           int               `json:"slots"`
 }
 type Config struct {
+	Refresh      int       `json:"catalog_refresh_seconds,omitempty"`
+	Partial      bool      `json:"allow_partial_start,omitempty"`
 	ObserverFile string    `json:"observer_token_file,omitempty"`
 	Listen       string    `json:"listen"`
 	TokenFile    string    `json:"token_file"`
@@ -53,6 +57,10 @@ type Config struct {
 	Backends     []Backend `json:"backends"`
 }
 type worker struct {
+	machine                        *machine
+	targets                        map[string]string
+	refreshing                     chan struct{}
+	expires                        time.Time
 	jobCancel                      bool
 	settlementRoute                string
 	cli                            string
@@ -67,13 +75,15 @@ type worker struct {
 	retryAfter                     time.Time
 }
 type pool struct {
-	observer     string
-	mu           sync.Mutex
-	nodes        []*worker
-	aliases      []string
-	next         int
-	model, token string
-	client       *http.Client
+	tokenFile, observerFile string
+	interval                time.Duration
+	observer                string
+	mu                      sync.Mutex
+	nodes                   []*worker
+	aliases                 []string
+	next                    int
+	model, token            string
+	client                  *http.Client
 }
 
 func loopback(addr string) bool {
@@ -91,6 +101,13 @@ func token(path string) (string, error) {
 	}
 	return s, nil
 }
+
+// Revocation is fail closed. Rotation never grants a replacement token
+// authority until the operator explicitly restarts with a validated config.
+func currentKey(file, expected string) bool {
+	got, err := token(file)
+	return err == nil && subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
+}
 func newPool(c Config) (*pool, error) {
 	if !loopback(c.Listen) || c.Model == "" || len(c.Backends) == 0 {
 		return nil, errors.New("require a loopback listen address, a model and at least one backend")
@@ -99,13 +116,18 @@ func newPool(c Config) (*pool, error) {
 	if e != nil {
 		return nil, e
 	}
-	p := &pool{model: c.Model, token: key, client: &http.Client{Timeout: 17 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: 8}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	p := &pool{tokenFile: c.TokenFile, observerFile: c.ObserverFile, model: c.Model, token: key, client: &http.Client{Timeout: 17 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: 8}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	if c.ObserverFile != "" {
 		p.observer, e = token(c.ObserverFile)
 		if e != nil || p.observer == key {
 			return nil, errors.New("require a separate gateway observer credential")
 		}
 	}
+	if (c.Refresh != 0 && (c.Refresh < 5 || c.Refresh > 3600)) || (c.Partial && c.Refresh == 0) {
+		return nil, errors.New("partial startup requires catalog refresh, range 5..3600 seconds")
+	}
+	p.interval = time.Duration(c.Refresh) * time.Second
+	machines := map[string]*machine{}
 	seen := map[string]bool{}
 	routes := map[string]bool{}
 	for _, b := range c.Backends {
@@ -118,6 +140,20 @@ func newPool(c Config) (*pool, error) {
 			return nil, errors.New("remote backends require HTTPS")
 		}
 		w := &worker{endpoint: u.Scheme + "://" + u.Host + chat, slots: b.Slots}
+		if b.MachineID != "" || b.MachineSlots != 0 {
+			if !identifier.MatchString(b.MachineID) || b.MachineSlots < 1 || b.MachineSlots > 64 {
+				return nil, errors.New("require machine_id and machine_slots in 1..64")
+			}
+			m := machines[b.MachineID]
+			if m == nil {
+				m = &machine{limit: b.MachineSlots}
+				machines[b.MachineID] = m
+			}
+			if m.limit != b.MachineSlots {
+				return nil, errors.New("inconsistent machine capacity")
+			}
+			w.machine = m
+		}
 		if b.TokenFile != "" {
 			w.token, e = token(b.TokenFile)
 			if e != nil {
@@ -140,7 +176,7 @@ func newPool(c Config) (*pool, error) {
 		default:
 			return nil, errors.New("unknown backend auth")
 		}
-		if w.token == key {
+		if w.token == key || (w.token != "" && w.token == p.observer) {
 			return nil, errors.New("upstream and worker credentials must be distinct")
 		}
 		w.auth = b.Auth
@@ -162,6 +198,7 @@ func newPool(c Config) (*pool, error) {
 				return nil, errors.New("Ipnops pool requires an id and allowed kinds")
 			}
 			w.provider = "ipnops"
+			w.endpoint = w.origin + "/endpoint/chat/completions"
 			targets = b.IpnopsModels
 			w.poolID, w.kinds, w.inventory = b.PoolID, b.Kinds, b.Inventory
 		} else if len(targets) > 0 {
@@ -173,14 +210,16 @@ func newPool(c Config) (*pool, error) {
 			}
 			w.settlementRoute = b.SettlementRoute
 		}
-		if len(targets) > 0 {
-			if err := w.discover(p.client, targets); err != nil {
-				return nil, err
-			}
-		} else if w.provider == "openai" {
+		if w.provider == "openai" {
 			w.bindings[c.Model] = binding{ID: c.Model}
+			targets = map[string]string{c.Model: c.Model}
+		} else {
+			w.targets = targets
 		}
-		for alias := range w.bindings {
+		for alias, target := range targets {
+			if strings.TrimSpace(alias) == "" || strings.TrimSpace(target) == "" {
+				return nil, errors.New("empty model binding")
+			}
 			if !slices.Contains(p.aliases, alias) {
 				p.aliases = append(p.aliases, alias)
 			}
@@ -199,6 +238,24 @@ func newPool(c Config) (*pool, error) {
 		seen[u.Host] = true
 		p.nodes = append(p.nodes, w)
 	}
+	for _, w := range p.nodes {
+		if len(w.targets) == 0 {
+			continue
+		}
+		var err error
+		w.bindings, err = w.discover(context.Background(), p.client)
+		if err != nil && !c.Partial {
+			return nil, err
+		}
+		if p.interval > 0 {
+			w.expires = time.Now().Add(p.interval)
+		}
+	}
+	if c.Partial {
+		if aliases, _, _, _ := p.capabilities(); len(aliases) == 0 {
+			return nil, errors.New("partial startup requires a usable model")
+		}
+	}
 	slices.Sort(p.aliases)
 	return p, nil
 }
@@ -206,9 +263,11 @@ func newPool(c Config) (*pool, error) {
 // Reserve under the same lock as selection. Rotate ties and respect different
 // worker capacities. A failed request is never replayed to another machine.
 func (p *pool) acquire(now time.Time, alias string, tokens int) *worker {
-	return p.reserve(now, alias, tokens, "")
+	w, _, _ := p.reserve(now, alias, tokens, "")
+	return w
 }
-func (p *pool) reserve(now time.Time, alias string, tokens int, route string) *worker {
+func (p *pool) reserve(now time.Time, alias string, tokens int, route string) (*worker, binding, bool) {
+	eligible := false
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var best *worker
@@ -219,11 +278,18 @@ func (p *pool) reserve(now time.Time, alias string, tokens int, route string) *w
 		if route != "" && w.settlementRoute != route {
 			continue
 		}
+		if !w.active(now) {
+			if w.targets[alias] != "" {
+				eligible = true
+			}
+			continue
+		}
 		b, ok := w.bindings[alias]
 		if !ok || (b.Limit > 0 && tokens > b.Limit) {
 			continue
 		}
-		if w.busy >= w.slots || now.Before(w.retryAfter) {
+		eligible = true
+		if (w.machine != nil && w.machine.busy >= w.machine.limit) || w.busy >= w.slots || now.Before(w.retryAfter) {
 			continue
 		}
 		if best == nil || w.busy*best.slots < best.busy*w.slots {
@@ -233,14 +299,21 @@ func (p *pool) reserve(now time.Time, alias string, tokens int, route string) *w
 	}
 	if best != nil {
 		best.busy++
+		if best.machine != nil {
+			best.machine.busy++
+		}
 		p.next = (idx + 1) % len(p.nodes)
+		return best, best.bindings[alias], true
 	}
-	return best
+	return nil, binding{}, eligible
 }
 func (p *pool) release(w *worker, failed bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	w.busy--
+	if w.machine != nil {
+		w.machine.busy--
+	}
 	if failed {
 		w.retryAfter = time.Now().Add(10 * time.Second)
 	}
@@ -252,15 +325,19 @@ func fail(w http.ResponseWriter, status int, msg string) {
 func (p *pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
+	if len(r.Header.Values("Authorization")) != 1 {
+		fail(w, 401, "unauthorized")
+		return
+	}
 	auth := []byte(r.Header.Get("Authorization"))
-	if p.observer != "" && subtle.ConstantTimeCompare(auth, []byte("Bearer "+p.observer)) == 1 {
+	if p.observer != "" && subtle.ConstantTimeCompare(auth, []byte("Bearer "+p.observer)) == 1 && currentKey(p.observerFile, p.observer) {
 		path := r.URL.Path
 		if r.Method != "GET" || !(path == "/v1/compute" || path == "/v1/capabilities" || path == "/v1/models" || strings.HasPrefix(path, "/v1/jobs/")) {
 			fail(w, 403, "read only")
 			return
 		}
 		w.Header().Set("X-Furcate-Access", "observe")
-	} else if subtle.ConstantTimeCompare(auth, []byte("Bearer "+p.token)) != 1 {
+	} else if subtle.ConstantTimeCompare(auth, []byte("Bearer "+p.token)) != 1 || !currentKey(p.tokenFile, p.token) {
 		fail(w, 401, "unauthorized")
 		return
 	}
@@ -269,31 +346,24 @@ func (p *pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == "GET" && r.URL.Path == "/v1/compute" {
+		p.refresh("")
 		json.NewEncoder(w).Encode(map[string]any{"providers": p.capacity(r.Context())})
 		return
 	}
 	if r.Method == "GET" && r.URL.Path == "/v1/models" {
+		p.refresh("")
+		aliases, _, _, _ := p.capabilities()
 		models := []map[string]string{}
-		for _, alias := range p.aliases {
+		for _, alias := range aliases {
 			models = append(models, map[string]string{"id": alias, "object": "model", "owned_by": "furcate"})
 		}
 		json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": models})
 		return
 	}
 	if r.Method == "GET" && r.URL.Path == "/v1/capabilities" {
-		p.mu.Lock()
-		total, free := 0, 0
-		for _, n := range p.nodes {
-			if len(n.bindings) == 0 {
-				continue
-			}
-			total += n.slots
-			if !time.Now().Before(n.retryAfter) {
-				free += n.slots - n.busy
-			}
-		}
-		p.mu.Unlock()
-		json.NewEncoder(w).Encode(map[string]any{"os": runtime.GOOS, "arch": runtime.GOARCH, "models": p.aliases, "slots": total, "available_slots": free, "operations": []string{chat}, "host_control": false})
+		p.refresh("")
+		aliases, total, free, unavailable := p.capabilities()
+		json.NewEncoder(w).Encode(map[string]any{"os": runtime.GOOS, "arch": runtime.GOARCH, "models": aliases, "unavailable_catalogs": unavailable, "slots": total, "available_slots": free, "operations": []string{chat}, "host_control": false})
 		return
 	}
 	if r.Method != "POST" || r.URL.Path != chat {
@@ -326,14 +396,12 @@ func (p *pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		route = q.Settlement.Route
 	}
-	if !slices.ContainsFunc(p.nodes, func(w *worker) bool {
-		b, ok := w.bindings[q.Model]
-		return (route == "" || route == w.settlementRoute) && ok && (b.Limit <= 0 || q.Max <= b.Limit)
-	}) {
+	p.refresh(q.Model)
+	n, selected, eligible := p.reserve(time.Now(), q.Model, q.Max, route)
+	if !eligible {
 		fail(w, 400, "route unavailable or model output limit exceeded")
 		return
 	}
-	n := p.reserve(time.Now(), q.Model, q.Max, route)
 	if n == nil {
 		w.Header().Set("Retry-After", "1")
 		fail(w, 503, "no worker slot available")
@@ -343,7 +411,7 @@ func (p *pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer func() { p.release(n, failed) }()
 	// Re-encode validated fields. Never forward caller headers, credentials or URLs.
 	alias := q.Model
-	q.Model = n.bindings[q.Model].ID
+	q.Model = selected.ID
 	var body []byte
 	endpoint := n.endpoint
 	if q.Settlement != nil {
@@ -370,6 +438,10 @@ func (p *pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if e != nil {
 		fail(w, 502, "local model identity unavailable")
+		return
+	}
+	if !currentKey(p.tokenFile, p.token) {
+		fail(w, 401, "unauthorized")
 		return
 	}
 	hc := *p.client
@@ -452,6 +524,12 @@ func main() {
 	d.DisallowUnknownFields()
 	if d.Decode(&cfg) != nil || d.Decode(new(any)) != io.EOF {
 		log.Fatal("invalid configuration")
+	}
+	if *check {
+		if cfg.Partial && cfg.Refresh == 0 {
+			log.Fatal("partial startup requires catalog refresh")
+		}
+		cfg.Partial = false
 	}
 	p, e := newPool(cfg)
 	if e != nil {

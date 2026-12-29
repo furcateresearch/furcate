@@ -289,11 +289,26 @@ func cascade(s snapshot, now int64) bool {
 	}
 	return changed
 }
-func (c *controller) authorized(name, role string, b plan) bool {
-	return slices.ContainsFunc(c.cfg.Principals, func(a principal) bool { return a.Role == role && a.Name == name && permitted(a, b.Kind, b.Target) })
+
+// Cache at most once per principal within one ledger attempt. Discard
+// the cache on conflicts and when a waiting claim wakes up.
+type authorityChecks map[string]bool
+
+func (c *controller) authorized(cache authorityChecks, name, role string, b plan) bool {
+	for _, a := range c.cfg.Principals {
+		if a.Role != role || a.Name != name || !permitted(a, b.Kind, b.Target) {
+			continue
+		}
+		if _, ok := cache[name]; !ok {
+			cache[name] = currentKey(a.TokenFile, a.key)
+		}
+		return cache[name]
+	}
+	return false
 }
 func (c *controller) claim(s snapshot, p principal, now int64) *assignment {
 	ids := []string{}
+	checked := authorityChecks{}
 	for id, t := range s.Jobs {
 		if terminal(t) || t.State == "approval" {
 			continue
@@ -303,7 +318,7 @@ func (c *controller) claim(s snapshot, p principal, now int64) *assignment {
 				return nil
 			}
 		}
-		if !c.authorized(t.Author, "agent", t.Plan) || t.Plan.Kind == "restore" && !c.authorized(t.Approval, "approver", t.Plan) {
+		if !c.authorized(checked, t.Author, "agent", t.Plan) || t.Plan.Kind == "restore" && !c.authorized(checked, t.Approval, "approver", t.Plan) {
 			continue
 		}
 		if !slices.Contains(t.Plan.Agents, p.Name) || !permitted(p, t.Plan.Kind, t.Plan.Target) {
@@ -529,7 +544,8 @@ func (c *controller) act(s snapshot, p principal, path, method string, raw []byt
 			return 409, nil, false
 		}
 		sh := &t.Shards[a.Index]
-		if sh.Owner != p.Name || sh.Receipt != nil || sh.Until <= now || sh.Confirmed || !permitted(p, t.Plan.Kind, t.Plan.Target) || !c.authorized(t.Author, "agent", t.Plan) || t.Plan.Kind == "restore" && !c.authorized(t.Approval, "approver", t.Plan) {
+		checked := authorityChecks{}
+		if sh.Owner != p.Name || sh.Receipt != nil || sh.Until <= now || sh.Confirmed || !permitted(p, t.Plan.Kind, t.Plan.Target) || !c.authorized(checked, t.Author, "agent", t.Plan) || t.Plan.Kind == "restore" && !c.authorized(checked, t.Approval, "approver", t.Plan) {
 			return 409, nil, false
 		}
 		expected, _ := json.Marshal(c.assignment(t, sh))
@@ -607,11 +623,16 @@ func (c *controller) act(s snapshot, p principal, path, method string, raw []byt
 func (c *controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
+	if len(r.Header.Values("Authorization")) != 1 {
+		fail(w, 401, "unauthorized")
+		return
+	}
 	var p principal
 	for _, a := range c.cfg.Principals {
 		if a.observer != "" && hmac.Equal([]byte("Bearer "+a.observer), []byte(r.Header.Get("Authorization"))) {
 			p = a
 			p.Role = "observer"
+			p.TokenFile, p.key = a.ObserverFile, a.observer
 		}
 		if hmac.Equal([]byte("Bearer "+a.key), []byte(r.Header.Get("Authorization"))) {
 			p = a
@@ -640,6 +661,10 @@ func (c *controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s, e := c.store.read(ctx)
 		if e != nil {
 			break
+		}
+		if !currentKey(p.TokenFile, p.key) {
+			fail(w, 401, "unauthorized")
+			return
 		}
 		now := c.now().Unix()
 		expired := expire(s, now)

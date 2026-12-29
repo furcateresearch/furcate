@@ -86,8 +86,9 @@ func (n *worker) api(ctx context.Context, client *http.Client, path string, body
 	return nil
 }
 
-func (n *worker) discover(client *http.Client, targets map[string]string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func (n *worker) discover(parent context.Context, client *http.Client) (map[string]binding, error) {
+	bindings := map[string]binding{}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	var catalog struct {
 		Data []record `json:"data"`
@@ -95,14 +96,13 @@ func (n *worker) discover(client *http.Client, targets map[string]string) error 
 	path := "/v1/models"
 	if n.provider == "ipnops" {
 		path = "/endpoint/models"
-		n.endpoint = n.origin + "/endpoint/chat/completions"
 	}
 	if err := n.api(ctx, client, path, nil, &catalog); err != nil {
-		return err
+		return nil, err
 	}
-	for alias, target := range targets {
+	for alias, target := range n.targets {
 		if alias == "" || target == "" {
-			return errors.New("empty model binding")
+			return nil, errors.New("empty model binding")
 		}
 		for _, m := range catalog.Data {
 			if m.ID == "" {
@@ -115,16 +115,16 @@ func (n *worker) discover(client *http.Client, targets map[string]string) error 
 			} else if m.Kind != "chat" || m.ID != target {
 				continue
 			}
-			if _, exists := n.bindings[alias]; exists {
-				return errors.New("ambiguous model, configure the exact id")
+			if _, exists := bindings[alias]; exists {
+				return nil, errors.New("ambiguous model, configure the exact id")
 			}
-			n.bindings[alias] = binding{m.ID, m.ModelID, m.EndpointID, m.Max, m.Context}
+			bindings[alias] = binding{m.ID, m.ModelID, m.EndpointID, m.Max, m.Context}
 		}
-		if _, ok := n.bindings[alias]; !ok {
-			return fmt.Errorf("no online text model matches %q", target)
+		if _, ok := bindings[alias]; !ok {
+			return nil, fmt.Errorf("no online text model matches %q", target)
 		}
 	}
-	return nil
+	return bindings, nil
 }
 
 type load struct {
@@ -256,7 +256,7 @@ func (p *pool) capacity(ctx context.Context) []map[string]any {
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	out := []map[string]any{}
-	for i, n := range p.nodes {
+	for i, n := range p.snapshot() {
 		var details map[string]any
 		var e error
 		switch {
