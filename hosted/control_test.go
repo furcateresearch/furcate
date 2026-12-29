@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -326,5 +327,37 @@ func TestRevocationBeforeConfirmation(t *testing.T) {
 			l.call("a", "confirm", a, expected, nil)
 			l.call(name, "tasks/recover", nil, 401, nil)
 		})
+	}
+}
+
+func TestLocalSubmissionBurst(t *testing.T) {
+	l := setup(t)
+	const size = 32
+	start := make(chan struct{})
+	status := make(chan int, size)
+	for i := range size {
+		go func() {
+			<-start
+			b := plan{ID: "burst" + strconv.Itoa(i), Kind: "sum", Values: []int64{1, 2}, Agents: []string{"a", "b"}, Deadline: 300}
+			status <- l.request("author", "tasks", b).Code
+		}()
+	}
+	close(start)
+	for range size {
+		if code := <-status; code != 201 {
+			t.Errorf("submit returned %d", code)
+		}
+	}
+	s, err := l.c.store.read(context.Background())
+	if err != nil || len(s.Jobs) != size {
+		t.Fatalf("persisted %d jobs: %v", len(s.Jobs), err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	l.c.localTransaction <- struct{}{}
+	_, _, err = l.c.transaction(ctx, principal{}, "/v1/claim", "POST", nil)
+	<-l.c.localTransaction
+	if !errors.Is(err, context.Canceled) {
+		t.Fatal("canceled attempt entered ledger")
 	}
 }
