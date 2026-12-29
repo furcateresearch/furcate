@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"time"
+
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 )
@@ -44,10 +46,41 @@ func manage(ctx context.Context, unit, op string) error {
 		}
 	case "start":
 		if status.CurrentState == uint32(svc.Stopped) {
-			return windows.StartService(s, 0, nil)
+			if e = windows.StartService(s, 0, nil); e != nil {
+				return e
+			}
+			return waitService(ctx, s, svc.Running)
 		}
 	case "stop":
-		return windows.ControlService(s, windows.SERVICE_CONTROL_STOP, &status)
+		if e = windows.ControlService(s, windows.SERVICE_CONTROL_STOP, &status); e != nil {
+			return e
+		}
+		return waitService(ctx, s, svc.Stopped)
 	}
 	return errors.New("service state not eligible")
+}
+
+// SCM returns before the transition completes. Verify the resulting state
+// within the caller's lease, including asynchronous stop during rollback.
+func waitService(parent context.Context, s windows.Handle, want svc.State) error {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	var status windows.SERVICE_STATUS
+	for {
+		if err := windows.QueryServiceStatus(s, &status); err != nil {
+			return err
+		}
+		state := svc.State(status.CurrentState)
+		if state == want {
+			return nil
+		}
+		if state != svc.StartPending && state != svc.StopPending {
+			return errors.New("unexpected service state")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
 }

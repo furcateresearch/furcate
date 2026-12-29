@@ -229,9 +229,42 @@ func TestInferenceWorker(t *testing.T) {
 		t.Fatal(e)
 	}
 	cfg := executorConfig{Gateway: server.URL, GatewayToken: key, Models: []string{"model"}}
+	l.call("a", "confirm", a, 200, nil)
+	l.call("a", "confirm", a, 409, nil)
 	r := cfg.execute(context.Background(), server.Client(), a, l.keys["a"])
 	if r.Text != "yes" {
 		t.Fatal(r)
 	}
 	l.call("a", "receipt", r, 200, nil)
+}
+
+func TestBudgetAndConfirmation(t *testing.T) {
+	l := setup(t)
+	for i, p := range l.c.cfg.Principals {
+		if p.Name == "author" {
+			l.c.cfg.Principals[i].TokenBudget = 1024
+		}
+	}
+	b := plan{ID: "first", Kind: "infer", Target: "model", Prompts: []string{"test"}, Agents: []string{"a"}, Deadline: 400, generation: generation{Mode: "reasoning"}}
+	l.call("author", "tasks", b, 201, nil)
+	a := l.claim("a")
+	fake := a
+	fake.Prompt = "different"
+	l.call("a", "confirm", fake, 409, nil)
+	l.call("b", "confirm", a, 409, nil)
+	for i, p := range l.c.cfg.Principals {
+		if p.Name == "author" {
+			l.c.cfg.Principals[i].Targets = nil
+		}
+	}
+	l.call("a", "confirm", a, 409, nil)
+	for i, p := range l.c.cfg.Principals {
+		if p.Name == "author" {
+			l.c.cfg.Principals[i].Targets = []string{"model"}
+		}
+	}
+	b.ID = "extra"
+	l.call("author", "tasks", b, 429, nil)
+	l.now = 201
+	l.call("author", "tasks", b, 429, nil)
 }

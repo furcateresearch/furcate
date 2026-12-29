@@ -192,3 +192,13 @@ func completion(w http.ResponseWriter, alias, answer string, c *charge) {
 	}
 	json.NewEncoder(w).Encode(out)
 }
+
+func (g generation) budget(n int) int {
+	if n != 0 {
+		return n
+	}
+	if g.Mode == "reasoning" || g.Effort != "" {
+		return 1024
+	}
+	return 384
+}

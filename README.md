@@ -77,8 +77,8 @@ The standalone OS is Linux-based. The [hosted gateway, controller and worker](ho
 
 | Layer | Platform | Status |
 |---|---|---|
-| Hosted gateway, controller and worker | macOS and Linux | ARM64 smoke-tested. x86-64 cross-built |
-| Hosted gateway, controller and worker | Windows | x86-64 and ARM64 cross-built. Native validation pending |
+| Hosted gateway, controller and worker | macOS and Linux | ARM64 smoke-tested. Linux x86-64 smoke-tested on CI. macOS x86-64 cross-built |
+| Hosted gateway, controller and worker | Windows | x86-64 gateway, controller and worker smoke-tested on Windows CI. ARM64 cross-built |
 | Node daemon and CLI | Linux | Native node. Hardware features depend on host enrollment |
 | Node daemon and CLI | macOS | Development build. Linux SSH session recording unavailable |
 | Node daemon and CLI | Windows | No native full node in this release |

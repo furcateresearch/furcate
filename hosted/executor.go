@@ -135,13 +135,7 @@ func (w executorConfig) execute(ctx context.Context, h *http.Client, a assignmen
 		if a.generation.valid() && a.MaxTokens >= 0 && a.MaxTokens <= 4096 && slices.Contains(w.Models, a.Target) && len(a.Prompt) > 0 && len(a.Prompt) <= 4096 {
 			gatewayKey, e := token(w.GatewayToken)
 			if e == nil && key != gatewayKey {
-				budget := a.MaxTokens
-				if budget == 0 {
-					budget = 384
-					if a.Mode == "reasoning" || a.Effort != "" {
-						budget = 1024
-					}
-				}
+				budget := a.generation.budget(a.MaxTokens)
 				q := map[string]any{"model": a.Target, "max_tokens": budget, "temperature": 0, "messages": []any{map[string]string{"role": "user", "content": a.Prompt}}, "mode": a.Mode, "reasoning_effort": a.Effort}
 				var reply struct {
 					Choices []struct{ Message struct{ Content string } }
@@ -220,6 +214,14 @@ func (w executorConfig) run(ctx context.Context) error {
 		}
 		deadline := time.Unix(a.Until, 0)
 		run, cancel := context.WithDeadline(ctx, deadline.Add(-3*time.Second))
+		if a.Kind == "restore" || a.Kind == "infer" {
+			var response struct{ Confirmed bool }
+			_, err := post(run, h, base+"/v1/confirm", key, a, &response)
+			if err != nil || !response.Confirmed {
+				cancel()
+				continue
+			}
+		}
 		r := w.execute(run, h, a, key)
 		cancel()
 		for i := 0; i < len(w.Controllers)+1 && ctx.Err() == nil; i++ {

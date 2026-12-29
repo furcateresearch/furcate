@@ -26,6 +26,11 @@ jobs:
         with:
           python-version: '3.13'
       - run: go vet ./... && go test ./...
+      - name: Verify Windows service startup and rollback
+        if: runner.os == 'Windows'
+        env:
+          FURCATE_TEST_SCM: '1'
+        run: go test -count=1 -run '^TestWindowsRecovery$' -v .
       - run: |
           binary="furcate-hosted-$(go env GOOS)-$(go env GOARCH)$(go env GOEXE)"
           go build -trimpath -buildvcs=false -o "$binary" .

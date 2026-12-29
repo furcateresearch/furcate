@@ -17,12 +17,14 @@ import (
 )
 
 type principal struct {
-	Name      string   `json:"name"`
-	Role      string   `json:"role"`
-	TokenFile string   `json:"token_file"`
-	Skills    []string `json:"skills"`
-	Targets   []string `json:"targets"`
-	key       string
+	MaxActive   int      `json:"max_active,omitempty"`
+	TokenBudget int64    `json:"token_budget,omitempty"`
+	Name        string   `json:"name"`
+	Role        string   `json:"role"`
+	TokenFile   string   `json:"token_file"`
+	Skills      []string `json:"skills"`
+	Targets     []string `json:"targets"`
+	key         string
 }
 type controlConfig struct {
 	Site       string      `json:"site"`
@@ -52,11 +54,12 @@ type plan struct {
 	Deadline       int64    `json:"deadline"`
 }
 type shard struct {
-	Index   int      `json:"index"`
-	Attempt int      `json:"attempt"`
-	Owner   string   `json:"owner,omitempty"`
-	Until   int64    `json:"until,omitempty"`
-	Receipt *receipt `json:"receipt,omitempty"`
+	Confirmed bool     `json:"confirmed,omitempty"`
+	Index     int      `json:"index"`
+	Attempt   int      `json:"attempt"`
+	Owner     string   `json:"owner,omitempty"`
+	Until     int64    `json:"until,omitempty"`
+	Receipt   *receipt `json:"receipt,omitempty"`
 }
 type task struct {
 	Created  int64    `json:"created"`
@@ -123,7 +126,7 @@ func newController(cfg controlConfig) (*controller, error) {
 		if e != nil {
 			return nil, e
 		}
-		if !identifier.MatchString(p.Name) || seen[p.Name] || keys[key] || !slices.Contains([]string{"agent", "worker", "approver"}, p.Role) {
+		if p.MaxActive < 0 || p.TokenBudget < 0 || !identifier.MatchString(p.Name) || seen[p.Name] || keys[key] || !slices.Contains([]string{"agent", "worker", "approver"}, p.Role) {
 			return nil, errors.New("invalid or duplicate principal or credential")
 		}
 		p.key = key
@@ -346,6 +349,9 @@ func (t *task) complete(c *controller, p principal, r receipt, now int64) bool {
 	if sh.Receipt != nil {
 		return *sh.Receipt == r
 	}
+	if (t.Plan.Kind == "restore" || t.Plan.Kind == "infer") && !sh.Confirmed {
+		return false
+	}
 	if terminal(t) || sh.Until <= now {
 		return false
 	}
@@ -393,6 +399,30 @@ func decode(raw []byte, x any) bool {
 	d.DisallowUnknownFields()
 	return d.Decode(x) == nil && d.Decode(new(any)) == io.EOF
 }
+
+// Reserve the full maximum across all prompts at acceptance. Retained
+// reservations include cancelled and uncertain tasks so retries cannot reset a budget.
+func (b plan) cost() int64 {
+	if b.Kind != "infer" {
+		return 0
+	}
+	return int64(b.generation.budget(b.MaxTokens)) * int64(len(b.Prompts))
+}
+func withinBudget(s snapshot, p principal, b plan) bool {
+	active := 1
+	tokens := b.cost()
+	for _, t := range s.Jobs {
+		if t.Author != p.Name {
+			continue
+		}
+		if !terminal(t) {
+			active++
+		}
+		tokens += t.Plan.cost()
+	}
+	return (p.MaxActive == 0 || active <= p.MaxActive) && (p.TokenBudget == 0 || tokens <= p.TokenBudget)
+}
+
 func (c *controller) act(s snapshot, p principal, path, method string, raw []byte, now int64) (int, any, bool) {
 	if path == "/v1/tasks" && method == "POST" && p.Role == "agent" {
 		var b plan
@@ -409,6 +439,9 @@ func (c *controller) act(s snapshot, p principal, path, method string, raw []byt
 		}
 		if !c.validate(p, b, now) {
 			return 403, nil, false
+		}
+		if !withinBudget(s, p, b) {
+			return 429, nil, false
 		}
 		if b.After != "" {
 			parent := s.Jobs[b.After]
@@ -455,6 +488,28 @@ func (c *controller) act(s snapshot, p principal, path, method string, raw []byt
 			return 200, a, true
 		}
 		return 204, nil, false
+	}
+	if path == "/v1/confirm" && method == "POST" && p.Role == "worker" {
+		var a assignment
+		if !decode(raw, &a) {
+			return 400, nil, false
+		}
+		t := s.Jobs[a.ID]
+		if t == nil || t.State != "running" || a.Index < 0 || a.Index >= len(t.Shards) {
+			return 409, nil, false
+		}
+		sh := &t.Shards[a.Index]
+		if sh.Owner != p.Name || sh.Receipt != nil || sh.Until <= now || sh.Confirmed || !permitted(p, t.Plan.Kind, t.Plan.Target) || !c.authorized(t.Author, "agent", t.Plan) || t.Plan.Kind == "restore" && !c.authorized(t.Approval, "approver", t.Plan) {
+			return 409, nil, false
+		}
+		expected, _ := json.Marshal(c.assignment(t, sh))
+		got, _ := json.Marshal(a)
+		if string(expected) != string(got) {
+			return 409, nil, false
+		}
+		sh.Confirmed = true
+		t.event(now, "confirmed "+p.Name)
+		return 200, map[string]bool{"confirmed": true}, true
 	}
 	if path == "/v1/receipt" && method == "POST" && p.Role == "worker" {
 		var r receipt

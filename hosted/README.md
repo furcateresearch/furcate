@@ -109,7 +109,7 @@ Save as controller.json and run `furcate-hosted -controller controller.json`.
 {
   "site":"lab","listen":"127.0.0.1:17866","database":"lab.db",
   "principals":[
-    {"name":"planner","role":"agent","token_file":"plan.token","skills":["sum","infer","probe","restore"],"targets":["local","catalog"]},
+    {"name":"planner","role":"agent","max_active":8,"token_budget":32768,"token_file":"plan.token","skills":["sum","infer","probe","restore"],"targets":["local","catalog"]},
     {"name":"east","role":"worker","token_file":"east.token","skills":["sum","infer","probe","restore"],"targets":["local","catalog"]},
     {"name":"west","role":"worker","token_file":"west.token","skills":["sum"]},
     {"name":"ops","role":"approver","token_file":"ops.token","skills":["restore","infer"],"targets":["catalog","local"]}
@@ -144,6 +144,8 @@ POST /v1/tasks with the planner bearer, a unique id and a Unix deadline within 2
 * An after dependency gates execution without forwarding previous output. The same author must own both tasks. Depth is limited to 16. A failed or cancelled dependency cancels descendants. A conditional restore requires a failed probe receipt on the same worker and target. Timeout alone cannot trigger it.
 * POST /v1/tasks/{id}/approve with the separate ops bearer releases a restore. A worker must independently map the service name to a local unit. Linux uses systemd user services ending in .service, macOS uses the user's launchd GUI label, Windows uses the SCM service name and current account permissions. Use a disposable service for validation. A healthy endpoint requires no action. Only a proven stopped service is eligible. Failed health checks trigger a stop and verification attempt. Service manager races, process loss or timeouts can leave the outcome uncertain. Do not use for critical services.
 * POST /v1/tasks/{id}/cancel fences outstanding pure work and cancels pending tasks. Running inference and recovery return 409 because external effects may already be underway. Workers authenticate assignment receipts with a shared-key MAC. This proves key possession only. Pure work has up to three 30-second attempts. Lost inference or restoration leases become uncertain and require investigation. Inference leases last up to 100 seconds. A reviewer can POST /v1/tasks/{id}/resolve with `{"reference":"ticket-42"}` after inspecting the real effect and waiting for outstanding leases. This records failure and releases the restore lock. It never certifies success or automatically retries.
+* The optional max_active limits concurrent plans for an agent. token_budget reserves maximum output tokens across every prompt of every retained plan, including failed, cancelled and uncertain tasks. An exhausted budget returns 429. Zero or omitted disables each limit. These are output caps, separate from wallet or input costs.
+* Inference and recovery workers require a single-use confirmation committed by the controller before acting. A policy change loaded before confirmation can prevent execution. Upgrade controllers and workers together. Older workers cannot provide this check.
 * Policy is read at process start. Restart all controllers with the same policy for changes. Work already granted can run until its deadline. Keep the worker's local allowlist narrow.
 
 ## Controller storage and failover
