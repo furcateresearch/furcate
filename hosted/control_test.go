@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -297,5 +298,66 @@ func TestObserverCannotDispatchCancelOrReadPayload(t *testing.T) {
 	view, _ := json.Marshal(progress(full))
 	if bytes.Contains(view, []byte("private ")) || !bytes.Contains(view, []byte("outcome")) {
 		t.Fatal("sensitive receipt")
+	}
+}
+
+func TestRevocationBeforeConfirmation(t *testing.T) {
+	for _, name := range []string{"review", "author", "a"} {
+		t.Run(name, func(t *testing.T) {
+			l := setup(t)
+			b := plan{ID: "check", Kind: "probe", Agents: []string{"a"}, Target: "app", Deadline: 400}
+			l.call("author", "tasks", b, 201, nil)
+			a := l.claim("a")
+			l.call("a", "receipt", l.report(a, "failed"), 200, nil)
+			b.ID, b.Kind, b.After, b.OnProbeFailure = "recover", "restore", "check", true
+			l.call("author", "tasks", b, 201, nil)
+			l.call("review", "tasks/recover/approve", true, 200, nil)
+			a = l.claim("a")
+			for _, p := range l.c.cfg.Principals {
+				if p.Name == name {
+					if err := os.Remove(p.TokenFile); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			expected := 409
+			if name == "a" {
+				expected = 401
+			}
+			l.call("a", "confirm", a, expected, nil)
+			l.call(name, "tasks/recover", nil, 401, nil)
+		})
+	}
+}
+
+func TestLocalSubmissionBurst(t *testing.T) {
+	l := setup(t)
+	const size = 32
+	start := make(chan struct{})
+	status := make(chan int, size)
+	for i := range size {
+		go func() {
+			<-start
+			b := plan{ID: "burst" + strconv.Itoa(i), Kind: "sum", Values: []int64{1, 2}, Agents: []string{"a", "b"}, Deadline: 300}
+			status <- l.request("author", "tasks", b).Code
+		}()
+	}
+	close(start)
+	for range size {
+		if code := <-status; code != 201 {
+			t.Errorf("submit returned %d", code)
+		}
+	}
+	s, err := l.c.store.read(context.Background())
+	if err != nil || len(s.Jobs) != size {
+		t.Fatalf("persisted %d jobs: %v", len(s.Jobs), err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	l.c.localTransaction <- struct{}{}
+	_, _, err = l.c.transaction(ctx, principal{}, "/v1/claim", "POST", nil)
+	<-l.c.localTransaction
+	if !errors.Is(err, context.Canceled) {
+		t.Fatal("canceled attempt entered ledger")
 	}
 }

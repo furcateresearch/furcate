@@ -39,8 +39,8 @@ Save this as `gateway.json`. File paths are relative to the process working dire
 ```
 
 * `auth` selects `tenzro-key` (X-Tenzro-Api-Key) or `bearer` (Authorization). For an existing local DPoP sign-in, use `"auth":"tenzro-session"`, specify `"tenzro_cli"` as the absolute path of a trusted CLI and remove the backend token_file. The gateway reads the current user's ~/.tenzro/config.json and asks that CLI for a fresh proof for each inference request. The unexpired session must be bound to the exact loopback origin. Keep the identity and CLI on the model machine. Tunnel the gateway port to a remote caller. Sign in or renew separately.
-* `tenzro_model` selects an exact model_id or record id. Only online text input/output models match. Ambiguity stops startup. The server-specific id is sent upstream. To use a standard OpenAI-compatible endpoint, omit tenzro_model and use a model name the server accepts.
-* Check the configuration with `furcate-hosted -config gateway.json -check`. One GET /v1/models per Tenzro backend resolves its model at startup. This verifies discovery only. Restart after catalog or token changes. Do not interpret discovery as permission to infer.
+* `tenzro_model` selects an exact model_id or record id. Only online text input/output models match. Ambiguity blocks the entire backend. The server-specific id is sent upstream. To use a standard OpenAI-compatible endpoint, omit tenzro_model and use a model name the server accepts.
+* Check the configuration with `furcate-hosted -config gateway.json -check`. One GET /v1/models per Tenzro backend resolves its model at startup. This verifies discovery only. Restart after credential changes. Enable refresh below for changing catalogs. Do not interpret discovery as permission to infer.
 * Start with `furcate-hosted -config gateway.json`. Set FURCATE_ADVISOR_ADDR=127.0.0.1:17865, FURCATE_ADVISOR_MODEL=local and FURCATE_ADVISOR_TOKEN_FILE to the absolute path of bridge.token for the Enterprise site process. The advisor sends telemetry in prompts, so add only endpoints approved for those data.
 
 ## Use the LAN
@@ -109,7 +109,15 @@ Replace the example hostname and identifiers. Use an Ipnops project bearer key. 
 
 GET /v1/compute reads fresh capacity on demand. Backend numbers are zero-based configuration positions. Tenzro load is matched by endpoint and model against local providers on the first tenzro_listProviders page. No gossip URLs are followed. Ipnops /kinds is filtered to the configured pool and kinds. Optional /pools/{id}/workers returns resources and ready models for those kinds from live workers, excluding revoked or draining machines. Hostnames, account details and signed output links stay upstream.
 
-GET /v1/models lists approved aliases. Configure the same alias only on interchangeable replicas. The router picks the lowest occupied fraction, rotating ties. Slots are shared across aliases on each backend. Provider load is advisory and does not change local limits. Catalog failure at startup blocks that instance. Use separate instances to isolate upstream failures.
+GET /v1/models lists approved aliases. Configure the same alias only on interchangeable replicas. The router picks the lowest occupied fraction, rotating ties. Slots are shared across aliases on each backend. Provider load is advisory and does not change local limits. By default a catalog failure blocks startup and mappings stay fixed until restart.
+
+### Recovering private model routes
+
+Set `"catalog_refresh_seconds":60` at the gateway root to recheck Tenzro and Ipnops catalogs on demand. The range is 5 to 3600 seconds. Zero disables refresh. An authenticated inventory read or chat for the relevant alias triggers a due check. No background loop runs. A refresh batch has a five-second deadline. While a mapping is expired, only an interchangeable healthy backend can take new work. Missing or ambiguous targets remove that backend's mappings until a later successful check. Existing requests keep their original binding. An unavailable configured alias returns 503. Check `unavailable_catalogs` on GET /v1/capabilities.
+
+With refresh enabled, set `"allow_partial_start":true` to tolerate a failed catalog when at least one other model is mapped. Static OpenAI routes count as mapped without a health check. `-check` still requires every catalog. Configuration errors remain fatal. A catalog check never replays inference, jobs or payments.
+
+When several backend URLs serve the same hardware, set matching `"machine_id":"rack7"` and `"machine_slots":2` on each backend. The gateway applies both the shared ceiling and each backend's own slots. The machine ID stays local. The limit covers chat across this gateway process. Separate gateway instances, Ipnops jobs and direct traffic require independent capacity controls. Do not sum providers’ hardware reports as unique machines.
 
 ## Optional Ipnops jobs
 
@@ -198,3 +206,10 @@ Set an optional `observer_token_file` alongside the gateway's `token_file` and a
 The gateway observer may read capabilities, model aliases, capacity and job status for its trust domain. A controller observer sees only its agent's progress, placement, receipt outcomes and completed totals. It cannot read prompts, values, generated text, receipt authenticators or logs. Neither observer can submit work, cancel, approve or use inference. A successful observer read sets the response header `X-Furcate-Access: observe`. A dashboard must reject data without this marker. Preserve it across the authenticated tunnel.
 
 To put text workers behind an inference policy proxy, point each worker's gateway at the proxy on numeric loopback. Provision each worker with its own proxy key. Give only the proxy the gateway's primary key and isolate the gateway listener from worker accounts. Keep settlement credentials outside worker and dashboard traffic.
+
+
+### Revoking a local credential
+
+Remove or atomically replace the affected token file on every controller or gateway replica. Gateway callers, controller principals and observers must still match the key loaded at startup. A missing, changed or unreadable key denies access. Restart with the updated configuration to admit the replacement. Use distinct files for observers and operators. Revoke each separately.
+
+Controllers recheck the author and any required reviewer before granting a lease and again at confirmation. A worker also needs its current credential to confirm or report. Revoking a key cannot recall a confirmed external effect. Inspect uncertain outcomes before authorizing more work. This file check does not distribute key updates, revoke upstream sessions or remove existing orders. Cancel queued orders before reusing a principal name.

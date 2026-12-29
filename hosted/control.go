@@ -37,10 +37,11 @@ type controlConfig struct {
 	Principals []principal `json:"principals"`
 }
 type controller struct {
-	cfg     controlConfig
-	store   *ledger
-	now     func() time.Time
-	changed chan struct{}
+	localTransaction chan struct{}
+	cfg              controlConfig
+	store            *ledger
+	now              func() time.Time
+	changed          chan struct{}
 }
 type plan struct {
 	generation
@@ -147,7 +148,7 @@ func newController(cfg controlConfig) (*controller, error) {
 	if e != nil {
 		return nil, e
 	}
-	return &controller{cfg, l, time.Now, make(chan struct{}, 1)}, nil
+	return &controller{cfg: cfg, store: l, now: time.Now, changed: make(chan struct{}, 1), localTransaction: make(chan struct{}, 1)}, nil
 }
 func permitted(p principal, kind, target string) bool {
 	return slices.Contains(p.Skills, kind) && (target == "" || slices.Contains(p.Targets, target))
@@ -289,11 +290,26 @@ func cascade(s snapshot, now int64) bool {
 	}
 	return changed
 }
-func (c *controller) authorized(name, role string, b plan) bool {
-	return slices.ContainsFunc(c.cfg.Principals, func(a principal) bool { return a.Role == role && a.Name == name && permitted(a, b.Kind, b.Target) })
+
+// Cache at most once per principal within one ledger attempt. Discard
+// the cache on conflicts and when a waiting claim wakes up.
+type authorityChecks map[string]bool
+
+func (c *controller) authorized(cache authorityChecks, name, role string, b plan) bool {
+	for _, a := range c.cfg.Principals {
+		if a.Role != role || a.Name != name || !permitted(a, b.Kind, b.Target) {
+			continue
+		}
+		if _, ok := cache[name]; !ok {
+			cache[name] = currentKey(a.TokenFile, a.key)
+		}
+		return cache[name]
+	}
+	return false
 }
 func (c *controller) claim(s snapshot, p principal, now int64) *assignment {
 	ids := []string{}
+	checked := authorityChecks{}
 	for id, t := range s.Jobs {
 		if terminal(t) || t.State == "approval" {
 			continue
@@ -303,7 +319,7 @@ func (c *controller) claim(s snapshot, p principal, now int64) *assignment {
 				return nil
 			}
 		}
-		if !c.authorized(t.Author, "agent", t.Plan) || t.Plan.Kind == "restore" && !c.authorized(t.Approval, "approver", t.Plan) {
+		if !c.authorized(checked, t.Author, "agent", t.Plan) || t.Plan.Kind == "restore" && !c.authorized(checked, t.Approval, "approver", t.Plan) {
 			continue
 		}
 		if !slices.Contains(t.Plan.Agents, p.Name) || !permitted(p, t.Plan.Kind, t.Plan.Target) {
@@ -529,7 +545,8 @@ func (c *controller) act(s snapshot, p principal, path, method string, raw []byt
 			return 409, nil, false
 		}
 		sh := &t.Shards[a.Index]
-		if sh.Owner != p.Name || sh.Receipt != nil || sh.Until <= now || sh.Confirmed || !permitted(p, t.Plan.Kind, t.Plan.Target) || !c.authorized(t.Author, "agent", t.Plan) || t.Plan.Kind == "restore" && !c.authorized(t.Approval, "approver", t.Plan) {
+		checked := authorityChecks{}
+		if sh.Owner != p.Name || sh.Receipt != nil || sh.Until <= now || sh.Confirmed || !permitted(p, t.Plan.Kind, t.Plan.Target) || !c.authorized(checked, t.Author, "agent", t.Plan) || t.Plan.Kind == "restore" && !c.authorized(checked, t.Approval, "approver", t.Plan) {
 			return 409, nil, false
 		}
 		expected, _ := json.Marshal(c.assignment(t, sh))
@@ -607,11 +624,16 @@ func (c *controller) act(s snapshot, p principal, path, method string, raw []byt
 func (c *controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
+	if len(r.Header.Values("Authorization")) != 1 {
+		fail(w, 401, "unauthorized")
+		return
+	}
 	var p principal
 	for _, a := range c.cfg.Principals {
 		if a.observer != "" && hmac.Equal([]byte("Bearer "+a.observer), []byte(r.Header.Get("Authorization"))) {
 			p = a
 			p.Role = "observer"
+			p.TokenFile, p.key = a.ObserverFile, a.observer
 		}
 		if hmac.Equal([]byte("Bearer "+a.key), []byte(r.Header.Get("Authorization"))) {
 			p = a
@@ -637,28 +659,16 @@ func (c *controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	wait := r.URL.Path == "/v1/claim" && r.URL.Query().Get("wait") == "1"
 	for attempt := 0; attempt < 12; attempt++ {
-		s, e := c.store.read(ctx)
+		code, v, e := c.transaction(ctx, p, r.URL.Path, r.Method, raw)
+		if errors.Is(e, conflict) {
+			continue
+		}
 		if e != nil {
 			break
 		}
-		now := c.now().Unix()
-		expired := expire(s, now)
-		code, v, changed := c.act(s, p, r.URL.Path, r.Method, raw, now)
-		if changed {
-			cascade(s, now)
-		}
-		if changed || expired {
-			e = c.store.commit(ctx, s)
-			if errors.Is(e, conflict) {
-				continue
-			}
-			if e != nil {
-				break
-			}
-			select {
-			case c.changed <- struct{}{}:
-			default:
-			}
+		if code == 401 {
+			fail(w, 401, "unauthorized")
+			return
 		}
 		if code == 204 && wait {
 			wait = false
@@ -678,4 +688,47 @@ func (c *controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fail(w, 503, "state unavailable, retry using the same task id")
+}
+
+// A local bbolt site has a single controller. Serialize its read/modify/commit
+// attempts to avoid wasting the retry budget on stale snapshots. Never hold
+// the gate across a claim wait or a client read/write. Replicas use etcd CAS.
+func (c *controller) transaction(ctx context.Context, p principal, path, method string, raw []byte) (int, any, error) {
+	if c.store.db != nil {
+		select {
+		case c.localTransaction <- struct{}{}:
+			defer func() { <-c.localTransaction }()
+		case <-ctx.Done():
+			return 0, nil, ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
+	if !currentKey(p.TokenFile, p.key) {
+		return 401, nil, nil
+	}
+	s, e := c.store.read(ctx)
+	if e != nil {
+		return 0, nil, e
+	}
+	now := c.now().Unix()
+	expired := expire(s, now)
+	code, v, changed := c.act(s, p, path, method, raw, now)
+	if changed {
+		cascade(s, now)
+	}
+	if changed || expired {
+		if err := ctx.Err(); err != nil {
+			return 0, nil, err
+		}
+		if e = c.store.commit(ctx, s); e != nil {
+			return 0, nil, e
+		}
+		select {
+		case c.changed <- struct{}{}:
+		default:
+		}
+	}
+	return code, v, nil
 }
