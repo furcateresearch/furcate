@@ -48,6 +48,7 @@ type Backend struct {
 	Slots           int               `json:"slots"`
 }
 type Config struct {
+	NodeHealth   string    `json:"node_health,omitempty"`
 	Refresh      int       `json:"catalog_refresh_seconds,omitempty"`
 	Partial      bool      `json:"allow_partial_start,omitempty"`
 	ObserverFile string    `json:"observer_token_file,omitempty"`
@@ -75,6 +76,7 @@ type worker struct {
 	retryAfter                     time.Time
 }
 type pool struct {
+	nodeHealth              string
 	tokenFile, observerFile string
 	interval                time.Duration
 	observer                string
@@ -116,7 +118,10 @@ func newPool(c Config) (*pool, error) {
 	if e != nil {
 		return nil, e
 	}
-	p := &pool{tokenFile: c.TokenFile, observerFile: c.ObserverFile, model: c.Model, token: key, client: &http.Client{Timeout: 17 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: 8}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	if !nodeHealthURL(c.NodeHealth) {
+		return nil, errors.New("node health must be numeric loopback /healthz")
+	}
+	p := &pool{nodeHealth: c.NodeHealth, tokenFile: c.TokenFile, observerFile: c.ObserverFile, model: c.Model, token: key, client: &http.Client{Timeout: 17 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: 8}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	if c.ObserverFile != "" {
 		p.observer, e = token(c.ObserverFile)
 		if e != nil || p.observer == key {
@@ -342,6 +347,10 @@ func (p *pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/v1/jobs/") {
+		if r.Method == "POST" && !strings.HasSuffix(r.URL.Path, "/cancel") && !admits(r.Context(), p.client, p.nodeHealth) {
+			fail(w, 503, "node unavailable")
+			return
+		}
 		p.job(w, r)
 		return
 	}
@@ -353,6 +362,9 @@ func (p *pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" && r.URL.Path == "/v1/models" {
 		p.refresh("")
 		aliases, _, _, _ := p.capabilities()
+		if !admits(r.Context(), p.client, p.nodeHealth) {
+			aliases = []string{}
+		}
 		models := []map[string]string{}
 		for _, alias := range aliases {
 			models = append(models, map[string]string{"id": alias, "object": "model", "owned_by": "furcate"})
@@ -363,7 +375,12 @@ func (p *pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" && r.URL.Path == "/v1/capabilities" {
 		p.refresh("")
 		aliases, total, free, unavailable := p.capabilities()
-		json.NewEncoder(w).Encode(map[string]any{"os": runtime.GOOS, "arch": runtime.GOARCH, "models": aliases, "unavailable_catalogs": unavailable, "slots": total, "available_slots": free, "operations": []string{chat}, "host_control": false})
+		allowed := admits(r.Context(), p.client, p.nodeHealth)
+		if !allowed {
+			free = 0
+			aliases = []string{}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"os": runtime.GOOS, "arch": runtime.GOARCH, "models": aliases, "unavailable_catalogs": unavailable, "slots": total, "available_slots": free, "admission_open": allowed, "operations": []string{chat}, "host_control": false})
 		return
 	}
 	if r.Method != "POST" || r.URL.Path != chat {
@@ -442,6 +459,10 @@ func (p *pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !currentKey(p.tokenFile, p.token) {
 		fail(w, 401, "unauthorized")
+		return
+	}
+	if !admits(r.Context(), p.client, p.nodeHealth) {
+		fail(w, 503, "node unavailable")
 		return
 	}
 	hc := *p.client

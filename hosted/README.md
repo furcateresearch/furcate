@@ -245,3 +245,9 @@ Set the worker's controller list and TLS files together.
 Use a dedicated private CA. Give the controller a server certificate with its stable tailnet address as an IP SAN. Give each worker a separate client certificate with exactly one DNS SAN equal to its worker name, such as `east`. Keep private keys local to the corresponding machines and outside source control. The worker also needs its own matching controller bearer. Revoke a lost device by removing its bearer file at the controller, then rotate its certificate and token before readmission. Monitor certificate expiration and restart the affected services after renewal.
 
 The extra socket accepts TLS 1.3 worker claims, confirmations and receipts only. Keep the primary API and gateway on loopback. Limit tailnet access to enrolled devices. Workers reconnect outbound after network changes. Their addresses can change independently of the configured controller address. If the controller is offline, work pauses. Inspect uncertain effects before issuing another order. There is no fallback to a LAN address or plaintext.
+
+## Respect the native scheduler
+
+When a native Furcate node shares a host with a gateway or worker, set `"node_health":"http://127.0.0.1:7616/healthz"` in **both** role files. The check is optional on a standalone hosted installation. Only a numeric loopback URL with the exact path is allowed. The endpoint must return `state` equal to `active` and `accepts_work` equal to true. Unreachable or malformed health responses close admission.
+
+A closed gateway advertises zero free slots and no selectable aliases. Inventory, job status and authorized cancellation remain available. A closed worker waits 30 seconds between local checks and takes no new work. It checks again after a waiting claim returns. Existing effects can still finish. This setting never clears a native cordon or changes a thermal threshold. Inspect the node before returning it to service.

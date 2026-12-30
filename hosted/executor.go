@@ -20,6 +20,7 @@ type service struct {
 	Unit   string `json:"unit"`
 }
 type executorConfig struct {
+	NodeHealth   string             `json:"node_health,omitempty"`
 	Mesh         *meshKeys          `json:"cluster_tls,omitempty"`
 	Gateway      string             `json:"gateway"`
 	GatewayToken string             `json:"gateway_token_file"`
@@ -37,6 +38,9 @@ var serviceName = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.@-]{0,126}$")
 func (w executorConfig) validate() error {
 	if !identifier.MatchString(w.Site) || !identifier.MatchString(w.Name) || len(w.Controllers) == 0 {
 		return errors.New("need site, name and controllers")
+	}
+	if !nodeHealthURL(w.NodeHealth) {
+		return errors.New("node health must be numeric loopback /healthz")
 	}
 	for _, addr := range w.Controllers {
 		if !validOrigin(addr) || (w.Mesh != nil && !strings.HasPrefix(addr, "https://")) {
@@ -199,6 +203,14 @@ func (w executorConfig) run(ctx context.Context) error {
 	}
 	index := 0
 	for ctx.Err() == nil {
+		if !admits(ctx, local, w.NodeHealth) {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(30 * time.Second):
+				continue
+			}
+		}
 		base := w.Controllers[index]
 		var a assignment
 		status, e := post(ctx, h, base+"/v1/claim?wait=1", key, nil, &a)
@@ -220,7 +232,7 @@ func (w executorConfig) run(ctx context.Context) error {
 		if a.Site != w.Site || a.Owner != w.Name || a.Attempt < 1 || !identifier.MatchString(a.ID) {
 			return fmt.Errorf("invalid assignment for %s", w.Name)
 		}
-		if a.Until <= time.Now().Unix() {
+		if a.Until <= time.Now().Unix() || !admits(ctx, local, w.NodeHealth) {
 			continue
 		}
 		deadline := time.Unix(a.Until, 0)
