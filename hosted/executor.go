@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -19,6 +20,7 @@ type service struct {
 	Unit   string `json:"unit"`
 }
 type executorConfig struct {
+	Mesh         *meshKeys          `json:"cluster_tls,omitempty"`
 	Gateway      string             `json:"gateway"`
 	GatewayToken string             `json:"gateway_token_file"`
 	Models       []string           `json:"models"`
@@ -37,7 +39,7 @@ func (w executorConfig) validate() error {
 		return errors.New("need site, name and controllers")
 	}
 	for _, addr := range w.Controllers {
-		if !validOrigin(addr) {
+		if !validOrigin(addr) || (w.Mesh != nil && !strings.HasPrefix(addr, "https://")) {
 			return errors.New("invalid controller origin")
 		}
 	}
@@ -186,6 +188,15 @@ func (w executorConfig) run(ctx context.Context) error {
 	}
 	h := &http.Client{Timeout: 16 * time.Second, Transport: &http.Transport{}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer h.CloseIdleConnections()
+	local := h
+	if w.Mesh != nil {
+		cfg, err := w.Mesh.config(false)
+		if err != nil {
+			return err
+		}
+		h = &http.Client{Timeout: local.Timeout, Transport: &http.Transport{TLSClientConfig: cfg}, CheckRedirect: local.CheckRedirect}
+		defer h.CloseIdleConnections()
+	}
 	index := 0
 	for ctx.Err() == nil {
 		base := w.Controllers[index]
@@ -222,7 +233,7 @@ func (w executorConfig) run(ctx context.Context) error {
 				continue
 			}
 		}
-		r := w.execute(run, h, a, key)
+		r := w.execute(run, local, a, key)
 		cancel()
 		for i := 0; i < len(w.Controllers)+1 && ctx.Err() == nil; i++ {
 			ack, stop := context.WithDeadline(ctx, deadline)

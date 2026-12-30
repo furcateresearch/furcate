@@ -498,6 +498,18 @@ func main() {
 				log.Fatal(err)
 			}
 			defer controller.store.close()
+			if cfg.WorkerListener != nil {
+				srv, ln, err := controller.workerServer()
+				if err != nil {
+					log.Fatal(err)
+				}
+				defer srv.Close()
+				go func() {
+					if err := srv.ServeTLS(ln, "", ""); !errors.Is(err, http.ErrServerClosed) {
+						log.Fatal(err)
+					}
+				}()
+			}
 			serve(cfg.Listen, controller)
 		} else {
 			var cfg executorConfig
