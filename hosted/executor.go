@@ -20,17 +20,18 @@ type service struct {
 	Unit   string `json:"unit"`
 }
 type executorConfig struct {
-	NodeHealth   string             `json:"node_health,omitempty"`
-	Mesh         *meshKeys          `json:"cluster_tls,omitempty"`
-	Gateway      string             `json:"gateway"`
-	GatewayToken string             `json:"gateway_token_file"`
-	Models       []string           `json:"models"`
-	Site         string             `json:"site"`
-	Name         string             `json:"name"`
-	TokenFile    string             `json:"token_file"`
-	Controllers  []string           `json:"controllers"`
-	Sum          bool               `json:"sum"`
-	Services     map[string]service `json:"services"`
+	Teams        map[string]localTeam `json:"teams,omitempty"`
+	NodeHealth   string               `json:"node_health,omitempty"`
+	Mesh         *meshKeys            `json:"cluster_tls,omitempty"`
+	Gateway      string               `json:"gateway"`
+	GatewayToken string               `json:"gateway_token_file"`
+	Models       []string             `json:"models"`
+	Site         string               `json:"site"`
+	Name         string               `json:"name"`
+	TokenFile    string               `json:"token_file"`
+	Controllers  []string             `json:"controllers"`
+	Sum          bool                 `json:"sum"`
+	Services     map[string]service   `json:"services"`
 }
 
 var serviceName = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.@-]{0,126}$")
@@ -41,6 +42,9 @@ func (w executorConfig) validate() error {
 	}
 	if !nodeHealthURL(w.NodeHealth) {
 		return errors.New("node health must be numeric loopback /healthz")
+	}
+	if err := w.validateTeams(); err != nil {
+		return err
 	}
 	for _, addr := range w.Controllers {
 		if !validOrigin(addr) || (w.Mesh != nil && !strings.HasPrefix(addr, "https://")) {
@@ -136,13 +140,22 @@ func recoverService(ctx context.Context, s service, check func() bool, action se
 }
 func (w executorConfig) execute(ctx context.Context, h *http.Client, a assignment, key string) receipt {
 	r := receipt{ID: a.ID, Index: a.Index, Attempt: a.Attempt, Outcome: "failed"}
+	if !w.acceptTurn(a) {
+		r.MAC = sign(a, r, key)
+		return r
+	}
 	switch a.Kind {
+	case "turn":
+		r.Outcome = "ok"
 	case "infer":
 		if a.generation.valid() && a.MaxTokens >= 0 && a.MaxTokens <= 4096 && slices.Contains(w.Models, a.Target) && len(a.Prompt) > 0 && len(a.Prompt) <= 4096 {
 			gatewayKey, e := token(w.GatewayToken)
 			if e == nil && key != gatewayKey {
 				budget := a.generation.budget(a.MaxTokens)
 				q := map[string]any{"model": a.Target, "max_tokens": budget, "temperature": 0, "messages": []any{map[string]string{"role": "user", "content": a.Prompt}}, "mode": a.Mode, "reasoning_effort": a.Effort}
+				if a.Coordination != nil {
+					q["planner_model"] = a.Coordination.Model
+				}
 				var reply struct {
 					Choices []struct{ Message struct{ Content string } }
 				}

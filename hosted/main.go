@@ -61,6 +61,7 @@ type Config struct {
 	Backends     []Backend `json:"backends"`
 }
 type worker struct {
+	catalogPlanner                 bool
 	advisor                        *advisor
 	machine                        *machine
 	targets                        map[string]string
@@ -266,6 +267,7 @@ func newPool(c Config) (*pool, error) {
 			w.poolID, w.kinds, w.inventory = b.PoolID, b.Kinds, b.Inventory
 		} else if len(targets) > 0 {
 			w.provider = "tenzro"
+			w.catalogPlanner = true
 		}
 		if b.SettlementRoute != "" {
 			if w.provider != "tenzro" || !identifier.MatchString(b.SettlementRoute) || slices.ContainsFunc(p.nodes, func(x *worker) bool { return x.settlementRoute == b.SettlementRoute }) {
@@ -506,6 +508,15 @@ func (p *pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	failed := false
 	defer func() { p.release(n, failed) }()
+	if q.PlannerModel != "" {
+		catalog := n.catalogPlanner && selected.ModelID == q.PlannerModel && n.targets[q.Model] == q.PlannerModel
+		praecise := n.advisor != nil && n.advisor.cfg.Signed && !n.advisor.cfg.Remote
+		if (!catalog && !praecise) || !selected.matchesPlanner(q.PlannerModel) || p.nodeHealth == "" || q.Settlement != nil || q.Remote || *q.Template.Thinking {
+			fail(w, 403, "planner binding unavailable")
+			return
+		}
+		q.PlannerModel = ""
+	}
 	if n.advisor != nil {
 		failed = p.advise(w, r, n, q)
 		return
@@ -594,7 +605,19 @@ func main() {
 	check := flag.Bool("check", false, "validate configuration and resolve Tenzro catalog IDs without serving")
 	control := flag.String("controller", "", "task controller configuration")
 	execute := flag.String("worker", "", "task worker configuration")
+	client := flag.String("session", "", "team operator configuration")
 	flag.Parse()
+	if *client != "" {
+		if *path != "" || *control != "" || *execute != "" || *check || *info {
+			log.Fatal("choose one role")
+		}
+		var cfg sessionClient
+		readRole(*client, &cfg)
+		if err := cfg.run(flag.Args(), os.Stdin, os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if *control != "" || *execute != "" {
 		if *path != "" || (*control != "" && *execute != "") {
 			log.Fatal("choose one role")

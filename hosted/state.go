@@ -29,8 +29,9 @@ type ledger struct {
 	first      atomic.Uint32
 }
 type snapshot struct {
-	Revision int64            `json:"revision"`
-	Jobs     map[string]*task `json:"jobs"`
+	Sessions map[string]*session `json:"sessions,omitempty"`
+	Revision int64               `json:"revision"`
+	Jobs     map[string]*task    `json:"jobs"`
 }
 
 var bucket = []byte("tasks")
@@ -107,7 +108,7 @@ func (l *ledger) call(ctx context.Context, path string, body any, result any) er
 }
 func encode(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
 func (l *ledger) read(ctx context.Context) (snapshot, error) {
-	s := snapshot{Jobs: map[string]*task{}}
+	s := snapshot{Sessions: map[string]*session{}, Jobs: map[string]*task{}}
 	if l.db != nil {
 		e := l.db.View(func(tx *bolt.Tx) error {
 			b := tx.Bucket(bucket)
