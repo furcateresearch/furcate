@@ -15,6 +15,26 @@ For a first run, [build and test](#build-and-test) on one machine. For a Spark a
 
 Use [fast or reasoning mode](#fast-and-reasoning-modes) for inference and [Tenzro settlement](#tenzro-settlement) only with an authorized payer. Use the same channel and route for a session. An uncertain outcome requires reconciliation before resubmission.
 
+## Count capacity once
+
+Use one gateway per trust domain and one machine limit per physical host.
+Give all providers sharing that hardware the same `machine_id` and
+`machine_slots`. The gateway counts their slots against one ceiling,
+including a Praecise advisor alongside another provider. Reserve capacity
+separately across independent gateways. A second alias grants no extra RAM.
+
+The gateway rejects repeated backend sockets after normalizing host case,
+numeric addresses and ports. It compares local Praecise plans by file
+contents at startup, so a link or byte-for-byte copy cannot launch another
+controller. Distinct DNS names and edited plans can still describe the
+same device. Check the operator inventory and reserve each intentional
+replica once. Keep the existing provider when it already serves the weights.
+
+Furcate owns site admission and shared limits. Praecise owns inference
+placement inside the approved pool. A management console can read scoped
+measurements. Worker principals, model aliases and observer credentials
+do not create site admissions.
+
 ## Connect a local Tenzro server
 
 Create two separate credentials. Store a randomly generated bridge token in an owner-only file and provision an authorized Tenzro identity through your normal operator process. Do not copy tokens into JSON or command lines. On Linux or macOS you can generate the bridge token with `(umask 077; openssl rand -hex 32 > bridge.token)` in a new private directory. On Windows use the same file format under your user profile with permissions restricted to your account.

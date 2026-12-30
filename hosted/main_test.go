@@ -190,3 +190,36 @@ func TestObserverCannotInferOrSubmitJobs(t *testing.T) {
 		}
 	}
 }
+
+func TestCanonicalBackendIdentity(t *testing.T) {
+	for _, port := range []string{"", "0", "65536"} {
+		if _, err := newPool(config(t, "http://127.0.0.1:"+port)); err == nil {
+			t.Fatal("invalid port accepted")
+		}
+	}
+	for _, pair := range [][2]string{
+		{"https://Example.test", "https://example.test.:443/"},
+		{"http://127.0.0.1:8123", "http://127.0.0.1:08123/"},
+		{"http://[::1]:8123", "http://[0:0:0:0:0:0:0:1]:8123"},
+	} {
+		c := config(t, pair[0], pair[1])
+		if strings.HasPrefix(pair[0], "https:") {
+			path := filepath.Join(t.TempDir(), "token")
+			if err := os.WriteFile(path, []byte(strings.Repeat("a", 32)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			for i := range c.Backends {
+				c.Backends[i].TokenFile = path
+			}
+		}
+		if _, err := newPool(c); err == nil || !strings.Contains(err.Error(), "duplicate backend") {
+			t.Fatalf("expected duplicate for %v, got %v", pair, err)
+		}
+	}
+	if _, err := newPool(config(t, "http://127.0.0.1:09111")); err == nil {
+		t.Fatal("gateway loop")
+	}
+	if _, err := newPool(config(t, "http://127.0.0.1:8101", "http://127.0.0.1:8102")); err != nil {
+		t.Fatal(err)
+	}
+}

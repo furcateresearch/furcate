@@ -14,12 +14,14 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -112,6 +114,38 @@ func currentKey(file, expected string) bool {
 	got, err := token(file)
 	return err == nil && subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
 }
+
+// Every provider on the same machine shares one reservation counter.
+func capacity(machines map[string]*machine, b Backend) (*machine, error) {
+	if b.Praecise == nil && b.MachineID == "" && b.MachineSlots == 0 {
+		return nil, nil
+	}
+	if !identifier.MatchString(b.MachineID) || b.MachineSlots < 1 || b.MachineSlots > 64 {
+		return nil, errors.New("require machine_id and machine_slots in 1..64")
+	}
+	m := machines[b.MachineID]
+	if m == nil {
+		m = &machine{limit: b.MachineSlots}
+		machines[b.MachineID] = m
+	} else if m.limit != b.MachineSlots {
+		return nil, errors.New("inconsistent machine capacity")
+	}
+	return m, nil
+}
+
+// Compare sockets without resolving DNS or changing the origin used for TLS.
+func socketKey(host, port string) string {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		host = addr.Unmap().String()
+	} else {
+		host = strings.TrimSuffix(strings.ToLower(host), ".")
+	}
+	if number, err := strconv.ParseUint(port, 10, 16); err == nil {
+		port = strconv.FormatUint(number, 10)
+	}
+	return net.JoinHostPort(host, port)
+}
+
 func newPool(c Config) (*pool, error) {
 	if !loopback(c.Listen) || c.Model == "" || len(c.Backends) == 0 {
 		return nil, errors.New("require a loopback listen address, a model and at least one backend")
@@ -137,53 +171,52 @@ func newPool(c Config) (*pool, error) {
 	machines := map[string]*machine{}
 	seen := map[string]bool{}
 	routes := map[string]bool{}
-	plans := map[string]bool{}
+	plans := map[[32]byte]bool{}
+	listenHost, listenPort, _ := net.SplitHostPort(c.Listen)
+	listener := socketKey(listenHost, listenPort)
 	for _, b := range c.Backends {
+		m, err := capacity(machines, b)
+		if err != nil {
+			return nil, err
+		}
 		if b.Praecise != nil {
 			a, err := newAdvisor(b)
 			if err != nil {
 				return nil, err
 			}
-			if plans[a.cfg.Plan] || !identifier.MatchString(b.MachineID) {
-				return nil, errors.New("duplicate Praecise plan or invalid machine")
+			digest, err := planDigest(a.cfg.Plan)
+			if err != nil {
+				return nil, err
 			}
-			plans[a.cfg.Plan] = true
-			m := machines[b.MachineID]
-			if m == nil {
-				m = &machine{limit: b.MachineSlots}
-				machines[b.MachineID] = m
+			if plans[digest] {
+				return nil, errors.New("duplicate Praecise plan")
 			}
-			if m.limit != b.MachineSlots {
-				return nil, errors.New("inconsistent machine capacity")
-			}
+			plans[digest] = true
 			alias := a.cfg.Alias
 			p.aliases = append(p.aliases, alias)
 			p.nodes = append(p.nodes, &worker{provider: "praecise", advisor: a, machine: m, slots: 1, bindings: map[string]binding{alias: {ID: a.cfg.Model, Limit: a.cfg.Max}}})
 			continue
 		}
 		u, e := url.Parse(b.URL)
-		if e != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || b.Slots < 1 || b.Slots > 64 || seen[u.Host] || u.Host == c.Listen {
+		if e != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || b.Slots < 1 || b.Slots > 64 {
 			return nil, errors.New("invalid or duplicate backend or slots outside 1..64")
 		}
 		local := loopback(u.Host)
 		if u.Scheme != "https" && !(local && u.Scheme == "http") {
 			return nil, errors.New("remote backends require HTTPS")
 		}
-		w := &worker{endpoint: u.Scheme + "://" + u.Host + chat, slots: b.Slots}
-		if b.MachineID != "" || b.MachineSlots != 0 {
-			if !identifier.MatchString(b.MachineID) || b.MachineSlots < 1 || b.MachineSlots > 64 {
-				return nil, errors.New("require machine_id and machine_slots in 1..64")
-			}
-			m := machines[b.MachineID]
-			if m == nil {
-				m = &machine{limit: b.MachineSlots}
-				machines[b.MachineID] = m
-			}
-			if m.limit != b.MachineSlots {
-				return nil, errors.New("inconsistent machine capacity")
-			}
-			w.machine = m
+		port := u.Port()
+		if port == "" && u.Scheme == "https" && !strings.HasSuffix(u.Host, ":") {
+			port = "443"
 		}
+		if value, err := strconv.ParseUint(port, 10, 16); err != nil || value == 0 {
+			return nil, errors.New("invalid backend port")
+		}
+		keySocket := socketKey(u.Hostname(), port)
+		if seen[keySocket] || keySocket == listener {
+			return nil, errors.New("duplicate backend or gateway listener")
+		}
+		w := &worker{endpoint: u.Scheme + "://" + u.Host + chat, slots: b.Slots, machine: m}
 		if b.TokenFile != "" {
 			w.token, e = token(b.TokenFile)
 			if e != nil {
@@ -265,7 +298,7 @@ func newPool(c Config) (*pool, error) {
 			w.jobRoute, w.jobTimeout = b.JobRoute, b.JobTimeout
 			routes[b.JobRoute] = true
 		}
-		seen[u.Host] = true
+		seen[keySocket] = true
 		p.nodes = append(p.nodes, w)
 	}
 	for _, n := range p.nodes {

@@ -59,8 +59,12 @@ func advisorSettings(t *testing.T) Config {
 		t.Fatal(e)
 	}
 	c := config(t)
+	plan := filepath.Join(t.TempDir(), "plan")
+	if err := os.WriteFile(plan, []byte(`{"test":1}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	c.Backends = []Backend{{MachineID: "one", MachineSlots: 1, Slots: 1, Praecise: &praeciseConfig{
-		Binary: bin, Plan: filepath.Join(t.TempDir(), "plan"), Model: "internal", Alias: "local", Nodes: []string{"slot"}, Max: 256, Timeout: 3000, Signed: true, Remote: true}}}
+		Binary: bin, Plan: plan, Model: "internal", Alias: "local", Nodes: []string{"slot"}, Max: 256, Timeout: 3000, Signed: true, Remote: true}}}
 	return c
 }
 
@@ -142,5 +146,79 @@ func TestAdvisorPolicyAndDeadline(t *testing.T) {
 	n.machine.busy = 0
 	if call(p, strings.Replace(request, "test", "slow", 1), secret).Code != 503 || n.busy != 0 || n.machine.busy != 0 || n.advisor.child != nil {
 		t.Fatal("timeout did not release controller and slot")
+	}
+}
+
+func TestOnePlanPerAdvisor(t *testing.T) {
+	cfg := advisorSettings(t)
+	b := cfg.Backends[0]
+	other := *b.Praecise
+	b.Praecise = &other
+	other.Alias = "replica"
+	cfg.Backends = append(cfg.Backends, b)
+	original := other.Plan
+	for _, kind := range []string{"same", "copy", "hardlink", "symlink", "directory", "missing", "distinct"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			other.Plan = filepath.Join(dir, "other")
+			var err error
+			switch kind {
+			case "same":
+				other.Plan = original
+			case "copy":
+				err = os.WriteFile(other.Plan, []byte(`{"test":1}`), 0600)
+			case "hardlink":
+				err = os.Link(original, other.Plan)
+			case "symlink":
+				if err = os.Symlink(original, other.Plan); err != nil {
+					t.Skip(err)
+				}
+			case "directory":
+				other.Plan = dir
+			case "distinct":
+				err = os.WriteFile(other.Plan, []byte(`{"test":2}`), 0600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := newPool(cfg)
+			if kind != "distinct" {
+				if err == nil {
+					t.Fatal("plan accepted")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.closeAdvisors()
+			aliases, total, free, _ := p.capabilities()
+			if len(aliases) != 2 || total != 1 || free != 1 {
+				t.Fatal("incorrect shared capacity")
+			}
+		})
+	}
+}
+
+func TestMixedProvidersShareMachine(t *testing.T) {
+	c := advisorSettings(t)
+	c.Model = "regular"
+	c.Backends = append(c.Backends, Backend{URL: "http://127.0.0.1:8888", Slots: 3, MachineID: "one", MachineSlots: 1})
+	p, err := newPool(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.closeAdvisors()
+	if p.nodes[0].machine != p.nodes[1].machine {
+		t.Fatal("two reservations")
+	}
+	p.nodes[1].machine.busy = 1
+	_, total, free, _ := p.capabilities()
+	if total != 1 || free != 0 {
+		t.Fatal("double counted one machine")
+	}
+	c.Backends[1].MachineSlots = 2
+	if _, err := newPool(c); err == nil {
+		t.Fatal("conflicting limits accepted")
 	}
 }

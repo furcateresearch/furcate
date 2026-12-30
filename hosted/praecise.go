@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
@@ -55,9 +56,30 @@ type advisor struct {
 	last  advisorReply
 }
 
+// Byte identity also catches hard links, symbolic links and copied plans.
+// Leave model semantics and worker selection to Praecise.
+func planDigest(path string) ([sha256.Size]byte, error) {
+	var digest [sha256.Size]byte
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return digest, errors.New("expected a regular Praecise plan")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return digest, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return digest, err
+	}
+	copy(digest[:], h.Sum(nil))
+	return digest, nil
+}
+
 func newAdvisor(b Backend) (*advisor, error) {
 	c := *b.Praecise
-	if b.Slots != 1 || b.MachineID == "" || b.MachineSlots < 1 || b.MachineSlots > 64 ||
+	if b.Slots != 1 ||
 		b.URL != "" || b.TokenFile != "" || b.Auth != "" || b.CLI != "" || b.JobRoute != "" || b.JobCancel || b.JobTimeout != 0 || b.SettlementRoute != "" || b.Inventory ||
 		b.TenzroModel != "" || len(b.TenzroModels)+len(b.IpnopsModels)+len(b.Kinds) > 0 || b.PoolID != "" ||
 		!identifier.MatchString(c.Alias) || strings.TrimSpace(c.Model) == "" ||
