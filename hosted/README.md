@@ -131,7 +131,7 @@ switching providers. The maximum gateway deadline is 75 seconds.
 
 ## Build and test
 
-From the `hosted` directory, use Go 1.23 or later and Python 3. The smoke test starts temporary loopback replicas, a controller and two workers, checks that both workers contributed, then stops the processes. It needs no model account or wallet.
+From the `hosted` directory, use Go 1.27.5 for release builds (the module requires at least 1.26) and Python 3. The smoke test starts temporary loopback replicas, a controller and two workers, checks that both workers contributed, then stops the processes. It needs no model account or wallet.
 
 **Linux and macOS**
 
