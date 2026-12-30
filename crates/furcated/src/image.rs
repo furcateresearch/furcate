@@ -11,7 +11,7 @@
 //! whoever saw it that the alert means nothing.
 
 use furcate_host::firmware::{age, dmi_field, Age, Component, Firmware};
-use furcate_host::image::{assurance_of, drift, parse_bootc, parse_os_release, parse_ostree, Drift, Image};
+use furcate_host::image::{assurance_of, drift, parse_bootc, parse_ostree, Drift, Image};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -61,10 +61,16 @@ fn kernel_measured() -> bool {
 }
 
 pub fn collect(baseline: Option<&Image>, baseline_at: u64) -> ImageReport {
+    #[cfg(target_os = "macos")]
+    let (os_id, os_version) = (Some(String::from("macos")), crate::host::sysctl("kern.osproductversion"));
+    #[cfg(not(target_os = "macos"))]
     let (os_id, os_version) = read("/etc/os-release")
-        .map(|t| parse_os_release(&t))
+        .map(|t| furcate_host::image::parse_os_release(&t))
         .unwrap_or((None, None));
 
+    #[cfg(target_os = "macos")]
+    let kernel = crate::host::sysctl("kern.osrelease");
+    #[cfg(not(target_os = "macos"))]
     let kernel = read("/proc/sys/kernel/osrelease").map(|s| s.trim().to_string());
     let cmdline = read("/proc/cmdline").map(|s| s.trim().to_string());
 
@@ -198,7 +204,13 @@ mod tests {
         let r = collect(None, 0);
         // Every Linux machine has these two.
         assert!(r.image.kernel.is_some());
+        #[cfg(target_os = "linux")]
         assert!(r.image.cmdline.is_some());
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(r.image.os_id.as_deref(), Some("macos"));
+            assert!(r.image.os_version.is_some());
+        }
     }
 
     #[test]

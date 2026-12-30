@@ -87,6 +87,8 @@ struct Agent {
     /// can lift turns a container restarting into a machine out of service
     /// until somebody notices, which is worse than not cordoning at all.
     cordoned_by_workload: bool,
+    /// Latched at startup before any listener can advertise capacity.
+    maintenance_hold: bool,
 }
 
 /// Where the operation chain is kept between restarts.
@@ -123,7 +125,7 @@ fn fold_workloads_into_health(a: &mut Agent, inv: &furcate_health::Inventory) {
     // cordoned was a workload, put it back in service — a cordon only a human
     // can lift turns a container restarting into a machine out of the fleet
     // until somebody notices.
-    if inv.critical_degraded().is_empty() && a.cordoned_by_workload {
+    if inv.critical_degraded().is_empty() && a.cordoned_by_workload && !a.maintenance_hold {
         let _ = a.lifecycle.apply(Transition::Restore);
         a.cordoned_by_workload = false;
         a.chain.append(
@@ -392,6 +394,7 @@ impl Agent {
             ups: ups::Reading::Absent,
             shutdown: serde_json::json!({"configured": false}),
             cordoned_by_workload: false,
+            maintenance_hold: false,
         }
     }
 
@@ -403,6 +406,22 @@ impl Agent {
         match self.controller_seen_at {
             Some(t) => now.saturating_sub(t) > timeout_ms,
             None => true,
+        }
+    }
+
+    fn start_admission(&mut self, marker: &std::path::Path) {
+        // A missing file enables ordinary startup. An unreadable directory or
+        // a dangling symlink must never silently remove an operations hold.
+        self.maintenance_hold = !matches!(
+            std::fs::symlink_metadata(marker),
+            Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
+        );
+        let _ = self.lifecycle.apply(Transition::Attest);
+        let _ = self.lifecycle.apply(Transition::Admit);
+        let _ = self.lifecycle.apply(Transition::Schedule);
+        if self.maintenance_hold {
+            let _ = self.lifecycle.apply(Transition::Cordon);
+            assert!(!self.lifecycle.state().accepts_work(), "maintenance hold failed");
         }
     }
 
@@ -928,9 +947,7 @@ pub fn run() -> anyhow::Result<()> {
             a.models.insert(m.id.clone(), m);
         }
         a.bringup.settle(now_s());
-        let _ = a.lifecycle.apply(Transition::Attest);
-        let _ = a.lifecycle.apply(Transition::Admit);
-        let _ = a.lifecycle.apply(Transition::Schedule);
+        a.start_admission(&furcate_paths::config("maintenance.cordon"));
     }
 
     // Whose word this machine takes. Loaded once here rather than inside
@@ -2839,6 +2856,7 @@ its own quotes; inference is refused"
                     "checkpoints": a.checkpoints,
                     "autonomous": a.autonomous(now_ms(), CONTROLLER_TIMEOUT_MS),
                     "accepts_work": a.lifecycle.state().accepts_work(),
+                    "maintenance_hold": a.maintenance_hold,
                 }))
             }
         })
@@ -4564,6 +4582,11 @@ its own quotes; inference is refused"
                 // removed from scheduling, existing work untouched -- and the
                 // lifecycle machine already refuses transitions that do not
                 // make sense from where it is.
+                if a.maintenance_hold && matches!(intent, "restore" | "undrain") {
+                    a.chain.append(now_ms(), OpKind::Lifecycle, "site", intent, "maintenance hold");
+                    a.persist_chain();
+                    return Response::error(409, "maintenance hold is active");
+                }
                 let applied = match intent {
                     "drain" | "cordon" => Some(furcate_health::lifecycle::Transition::Cordon),
                     "undrain" | "restore" => Some(furcate_health::lifecycle::Transition::Restore),
@@ -5229,6 +5252,22 @@ mod tests {
         assert!(a.autonomous(999_999, CONTROLLER_TIMEOUT_MS));
         assert_eq!(a.ladder.rung(), before);
         assert_eq!(before, Rung::Nominal);
+    }
+
+    #[test]
+    fn maintenance_is_latched_before_serving_and_survives_restarts() {
+        let marker = std::env::current_exe().unwrap();
+        for _ in 0..2 {
+            let mut held = agent();
+            held.start_admission(&marker);
+            assert!(held.maintenance_hold);
+            assert_eq!(held.lifecycle.state().as_str(), "cordoned");
+            assert!(!held.lifecycle.state().accepts_work());
+        }
+        let mut active = agent();
+        active.start_admission(&marker.with_extension("nonexistent-cordon-test"));
+        assert!(!active.maintenance_hold);
+        assert!(active.lifecycle.state().accepts_work());
     }
 
     #[test]

@@ -115,6 +115,21 @@ pub fn uplink_mbps(primary: Option<&Link>) -> (u32, bool) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn default_gateway() -> Option<String> {
+    let result = std::process::Command::new("/sbin/route")
+        .args(["-n", "get", "default"])
+        .env("LC_ALL", "C")
+        .output().ok()?;
+    if !result.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(result.stdout).ok()?;
+    let gateway = text.lines().find_map(|line| line.trim().strip_prefix("gateway:"))?;
+    gateway.trim().parse::<std::net::Ipv4Addr>().ok().map(|ip| ip.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
 /// The default gateway, read from the kernel's route table.
 ///
 /// Parsed out of `/proc/net/route` rather than shelled out to `ip`, and that
@@ -419,7 +434,12 @@ mod tests {
         // first deployment shipped with the gateway layer silently missing.
         // Whatever this machine's routing looks like, the read must not panic.
         let _ = default_gateway();
+        #[cfg(target_os = "linux")]
         assert!(std::path::Path::new("/proc/net/route").exists());
+        #[cfg(target_os = "macos")]
+        if let Some(gateway) = default_gateway() {
+            assert!(gateway.parse::<std::net::Ipv4Addr>().is_ok());
+        }
     }
 
     #[test]

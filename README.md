@@ -12,6 +12,12 @@ chooses an inference worker within those limits. Praecise Engine executes
 the model. The adapter is off by default. Existing provider connections
 do not need a second model service.
 
+## Node upgrades
+
+Before restarting a drained native agent, create an empty `maintenance.cordon` file in the node's configuration directory. The daemon checks for it before accepting work. Verify `maintenance_hold=true`, `state=cordoned` and `accepts_work=false` in the health response. A workload recovery or restore request cannot clear this startup hold. After the reason for the drain is resolved, remove the file and restart the agent during a safe window. Creating the file alone does not drain an already running node. Older binaries need a separate admission barrier.
+
+On macOS the native agent reads the Darwin kernel, OS version, boot session, uptime and default IPv4 route through system tools. It counts shared root storage once. These observations describe host capacity. Accelerator capabilities come from each inference backend.
+
 ## Choose a deployment
 
 | Starting point | First step | What to verify |

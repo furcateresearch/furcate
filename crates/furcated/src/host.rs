@@ -11,6 +11,7 @@
 use furcate_host::filesystem::{assess, Concern, Mount, Trend};
 use furcate_host::platform::{parse_timedatectl, Build, Clock, Reboot};
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_os = "macos"))]
 use std::collections::BTreeMap;
 use std::process::Command;
 use std::sync::Mutex;
@@ -26,6 +27,52 @@ fn now_s() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn sysctl(key: &str) -> Option<String> {
+    let output = Command::new("/usr/sbin/sysctl").args(["-n", key]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+#[cfg(target_os = "macos")]
+fn root_mount() -> Option<Mount> {
+    // The APFS system and data volumes share space. Count it once at the root.
+    let output = Command::new("/bin/df").args(["-ki", "/"]).env("LC_ALL", "C").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let fields = text.lines().nth(1)?.split_whitespace().collect::<Vec<_>>();
+    let number = |n: usize| fields.get(n)?.parse::<u64>().ok();
+    let free_inodes = number(6)?;
+    let total_bytes = number(1)?.checked_mul(1024)?;
+    let free_bytes = number(3)?.checked_mul(1024)?;
+    if total_bytes == 0 || free_bytes > total_bytes {
+        return None;
+    }
+    let mounts = Command::new("/sbin/mount").output().ok()?;
+    let mounts = String::from_utf8(mounts.stdout).ok()?;
+    let kind = mounts.lines().find_map(|s| s.split_once(" on / ("))?.1.split([',', ')']).next()?;
+    Some(Mount {
+        path: "/".into(),
+        device: fields.first()?.to_string(),
+        fstype: kind.into(),
+        total_bytes,
+        free_bytes,
+        total_inodes: number(5)?.checked_add(free_inodes)?,
+        free_inodes,
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub fn mounts() -> Vec<Mount> {
+    root_mount().into_iter().collect()
+}
+
+#[cfg(not(target_os = "macos"))]
 /// Free space and inodes for one path.
 ///
 /// `statvfs` through libc would avoid a subprocess, but this crate has no libc
@@ -55,6 +102,7 @@ fn statvfs(path: &str) -> Option<(u64, u64, u64, u64)> {
 }
 
 /// Every durable mount on this machine.
+#[cfg(not(target_os = "macos"))]
 pub fn mounts() -> Vec<Mount> {
     let Ok(text) = std::fs::read_to_string("/proc/self/mounts") else {
         return Vec::new();
@@ -141,6 +189,19 @@ pub fn reboot() -> Reboot {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn build() -> Build {
+    let boot = sysctl("kern.boottime").and_then(|s| {
+        s.split_once("sec = ")?.1.split(',').next()?.trim().parse::<u64>().ok()
+    });
+    Build {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        kernel: sysctl("kern.osrelease").unwrap_or_default(),
+        uptime_secs: boot.map(|t| now_s().saturating_sub(t)).unwrap_or_default(),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn build() -> Build {
     let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
         .map(|s| s.trim().to_string())

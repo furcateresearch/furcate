@@ -108,6 +108,9 @@ pub fn collect() -> WakeReport {
         .unwrap_or(false);
 
     WakeReport {
+        #[cfg(target_os = "macos")]
+        boot_id: crate::host::sysctl("kern.bootsessionuuid"),
+        #[cfg(not(target_os = "macos"))]
         boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
             .ok()
             .map(|s| s.trim().to_string())
