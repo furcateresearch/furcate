@@ -73,6 +73,14 @@ Authenticate each local request with the appropriate gateway bearer. See [read-o
 
 ## Praecise Cluster
 
+[Cluster Community and the commercial advisor](https://github.com/Praecise/praecise-engine/blob/main/docs/editions.md)
+use the version 1 text protocol. The example below uses Community. For a managed
+pool, select the approved `praecise-cluster-managed` binary and provision
+`PLAN.policy.json` beside `PLAN` on the gateway host. Keep the same machine
+limits and worker allowlist. Check the managed plan before gateway startup.
+A missing or mismatched policy should stop dispatch. Never automatically
+switch editions after a refusal.
+
 Use this optional backend for a local GGUF instruct model or a separately
 approved group of inference workers. The gateway authenticates the
 request, checks site admission and reserves a shared machine slot.

@@ -23,6 +23,10 @@ chooses an inference worker within those limits. Praecise Engine executes
 the model. The adapter is off by default. Existing provider connections
 do not need a second model service.
 
+Use [Cluster Community or the managed advisor](hosted/README.md#praecise-cluster)
+for optional inference placement. The site retains control of admission,
+credentials and shared machine capacity with either edition.
+
 ## Node upgrades
 
 Before restarting a drained native agent, create an empty `maintenance.cordon` file in the node's configuration directory. The daemon checks for it before accepting work. Verify `maintenance_hold=true`, `state=cordoned` and `accepts_work=false` in the health response. A workload recovery or restore request cannot clear this startup hold. After the reason for the drain is resolved, remove the file and restart the agent during a safe window. Creating the file alone does not drain an already running node. Older binaries need a separate admission barrier.
