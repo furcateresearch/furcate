@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -19,6 +20,8 @@ type service struct {
 	Unit   string `json:"unit"`
 }
 type executorConfig struct {
+	NodeHealth   string             `json:"node_health,omitempty"`
+	Mesh         *meshKeys          `json:"cluster_tls,omitempty"`
 	Gateway      string             `json:"gateway"`
 	GatewayToken string             `json:"gateway_token_file"`
 	Models       []string           `json:"models"`
@@ -36,8 +39,11 @@ func (w executorConfig) validate() error {
 	if !identifier.MatchString(w.Site) || !identifier.MatchString(w.Name) || len(w.Controllers) == 0 {
 		return errors.New("need site, name and controllers")
 	}
+	if !nodeHealthURL(w.NodeHealth) {
+		return errors.New("node health must be numeric loopback /healthz")
+	}
 	for _, addr := range w.Controllers {
-		if !validOrigin(addr) {
+		if !validOrigin(addr) || (w.Mesh != nil && !strings.HasPrefix(addr, "https://")) {
 			return errors.New("invalid controller origin")
 		}
 	}
@@ -186,8 +192,25 @@ func (w executorConfig) run(ctx context.Context) error {
 	}
 	h := &http.Client{Timeout: 16 * time.Second, Transport: &http.Transport{}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer h.CloseIdleConnections()
+	local := h
+	if w.Mesh != nil {
+		cfg, err := w.Mesh.config(false)
+		if err != nil {
+			return err
+		}
+		h = &http.Client{Timeout: local.Timeout, Transport: &http.Transport{TLSClientConfig: cfg}, CheckRedirect: local.CheckRedirect}
+		defer h.CloseIdleConnections()
+	}
 	index := 0
 	for ctx.Err() == nil {
+		if !admits(ctx, local, w.NodeHealth) {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(30 * time.Second):
+				continue
+			}
+		}
 		base := w.Controllers[index]
 		var a assignment
 		status, e := post(ctx, h, base+"/v1/claim?wait=1", key, nil, &a)
@@ -209,7 +232,7 @@ func (w executorConfig) run(ctx context.Context) error {
 		if a.Site != w.Site || a.Owner != w.Name || a.Attempt < 1 || !identifier.MatchString(a.ID) {
 			return fmt.Errorf("invalid assignment for %s", w.Name)
 		}
-		if a.Until <= time.Now().Unix() {
+		if a.Until <= time.Now().Unix() || !admits(ctx, local, w.NodeHealth) {
 			continue
 		}
 		deadline := time.Unix(a.Until, 0)
@@ -222,7 +245,7 @@ func (w executorConfig) run(ctx context.Context) error {
 				continue
 			}
 		}
-		r := w.execute(run, h, a, key)
+		r := w.execute(run, local, a, key)
 		cancel()
 		for i := 0; i < len(w.Controllers)+1 && ctx.Err() == nil; i++ {
 			ack, stop := context.WithDeadline(ctx, deadline)

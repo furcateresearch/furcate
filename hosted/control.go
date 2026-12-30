@@ -29,12 +29,13 @@ type principal struct {
 	key          string
 }
 type controlConfig struct {
-	Site       string      `json:"site"`
-	Listen     string      `json:"listen"`
-	Database   string      `json:"database"`
-	Etcd       []string    `json:"etcd"`
-	EtcdToken  string      `json:"etcd_token_file"`
-	Principals []principal `json:"principals"`
+	WorkerListener *workerListener `json:"worker_listener,omitempty"`
+	Site           string          `json:"site"`
+	Listen         string          `json:"listen"`
+	Database       string          `json:"database"`
+	Etcd           []string        `json:"etcd"`
+	EtcdToken      string          `json:"etcd_token_file"`
+	Principals     []principal     `json:"principals"`
 }
 type controller struct {
 	localTransaction chan struct{}

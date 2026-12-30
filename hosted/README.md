@@ -213,3 +213,41 @@ To put text workers behind an inference policy proxy, point each worker's gatewa
 Remove or atomically replace the affected token file on every controller or gateway replica. Gateway callers, controller principals and observers must still match the key loaded at startup. A missing, changed or unreadable key denies access. Restart with the updated configuration to admit the replacement. Use distinct files for observers and operators. Revoke each separately.
 
 Controllers recheck the author and any required reviewer before granting a lease and again at confirmation. A worker also needs its current credential to confirm or report. Revoking a key cannot recall a confirmed external effect. Inspect uncertain outcomes before authorizing more work. This file check does not distribute key updates, revoke upstream sessions or remove existing orders. Cancel queued orders before reusing a principal name.
+
+## Workers that change networks
+
+Keep the controller's usual `listen` on numeric loopback. For workers on a private tailnet, add an optional listener to the controller configuration.
+
+```json
+{
+  "worker_listener": {
+    "listen": "100.64.10.1:17868",
+    "ca_file": "cluster-ca.pem",
+    "cert_file": "hub.pem",
+    "key_file": "hub.key"
+  }
+}
+```
+
+Set the worker's controller list and TLS files together.
+
+```json
+{
+  "controllers": ["https://100.64.10.1:17868"],
+  "cluster_tls": {
+    "ca_file": "cluster-ca.pem",
+    "cert_file": "east.pem",
+    "key_file": "east.key"
+  }
+}
+```
+
+Use a dedicated private CA. Give the controller a server certificate with its stable tailnet address as an IP SAN. Give each worker a separate client certificate with exactly one DNS SAN equal to its worker name, such as `east`. Keep private keys local to the corresponding machines and outside source control. The worker also needs its own matching controller bearer. Revoke a lost device by removing its bearer file at the controller, then rotate its certificate and token before readmission. Monitor certificate expiration and restart the affected services after renewal.
+
+The extra socket accepts TLS 1.3 worker claims, confirmations and receipts only. Keep the primary API and gateway on loopback. Limit tailnet access to enrolled devices. Workers reconnect outbound after network changes. Their addresses can change independently of the configured controller address. If the controller is offline, work pauses. Inspect uncertain effects before issuing another order. There is no fallback to a LAN address or plaintext.
+
+## Respect the native scheduler
+
+When a native Furcate node shares a host with a gateway or worker, set `"node_health":"http://127.0.0.1:7616/healthz"` in **both** role files. The check is optional on a standalone hosted installation. Only a numeric loopback URL with the exact path is allowed. The endpoint must return `state` equal to `active` and `accepts_work` equal to true. Unreachable or malformed health responses close admission.
+
+A closed gateway advertises zero free slots and no selectable aliases. Inventory, job status and authorized cancellation remain available. A closed worker waits 30 seconds between local checks and takes no new work. It checks again after a waiting claim returns. Existing effects can still finish. This setting never clears a native cordon or changes a thermal threshold. Inspect the node before returning it to service.
