@@ -49,6 +49,66 @@ Place the bridge on the caller's machine. Add backend entries for the same model
 
 Authenticate each local request with the appropriate gateway bearer. See [read-only monitoring](#read-only-monitoring) for dashboard access. GET /v1/models lists the alias. GET /v1/capabilities shows architecture and available slots, which describe local scheduling capacity, not GPU health. POST /v1/chat/completions supports text messages, max_tokens from 1 to 4096 within the upstream limit, temperature, stream=false and chat_template_kwargs.enable_thinking. Requests and replies are capped at 2 MiB. A full pool returns 503. A failed upstream returns 502. Transport, quota, identity, malformed reply and server failures cool down the affected worker for 10 seconds. Other workers can handle subsequent requests.
 
+## Praecise Cluster
+
+Use this optional backend for a local GGUF instruct model or a separately
+approved group of inference workers. The gateway authenticates the
+request, checks site admission and reserves a shared machine slot.
+[Praecise Cluster](https://github.com/Praecise/praecise-engine/tree/main/praecise-cluster)
+selects an eligible worker and Praecise Engine runs inference. Existing
+HTTP providers continue to work independently. If a model is already
+served by another provider, keep that binding unless you have budgeted
+a second copy of the weights.
+
+Install a matching controller and worker. Prepare the operator-owned
+[plan and profiles](https://github.com/Praecise/praecise-engine/blob/main/praecise-cluster/README.md).
+Use a distinct public alias and a separate plan for this backend. The example
+uses the local slot of the Engine guide. Replace paths and limits for the site.
+
+```json
+{
+  "listen":"127.0.0.1:9111", "model":"advisor", "token_file":"gateway.token",
+  "observer_token_file":"observer.token",
+  "backends":[{
+    "machine_id":"workstation", "machine_slots":1, "slots":1,
+    "praecise":{
+      "binary":"/opt/inference/praecise-cluster", "plan":"/opt/inference/plan.json",
+      "alias":"advisor", "model":"demo", "allowed_nodes":["local"],
+      "max_output_tokens":384, "deadline_ms":15000,
+      "require_signed":false, "allow_remote":false
+    }
+  }]
+}
+```
+
+Use distinct gateway and observer tokens as described above. Keep the
+binary, plan and credentials writable only by trusted operators. Run
+`furcate-hosted -config gateway.json -check`. The controller quotes a
+synthetic one-token request without loading a model. This verifies plan
+admission. To check worker readiness, start the gateway without `-check`.
+The first admitted completion loads the model. Repeated requests reuse
+the controller until shutdown or a transport failure.
+
+Send one user message to the authenticated `POST /v1/chat/completions`
+route. Use Fast, no streaming, and omit temperature or set it to zero.
+Reasoning mode, settlement and multi-turn history are unsupported on this
+backend. The gateway returns only the public alias and assistant answer.
+`GET /v1/compute` reports the configured policy and, after success, the
+last backend type, estimated and measured milliseconds and signature
+status. These values describe one successful request. An available
+entry means the backend is configured. Test worker readiness separately
+with the [local integration check](https://github.com/Praecise/praecise-engine/blob/main/docs/site-inference.md#local-integration-check).
+
+A backend occupies one gateway slot. Give every provider sharing the same
+hardware the same machine ID and ceiling. The site operator must also
+reserve the corresponding resources on each remote host. The pipe adapter
+does not acquire remote GPU leases or enrol machines. To authorize SSH,
+pin worker keys in the plan, configure `PRAECISE_REMOTE_ALLOW` for the
+gateway, and enable both `allow_remote` and `require_signed`. A direct
+gateway client must additionally send `"praecise_remote":true` for that
+request. The default is local only. An unavailable route fails without
+switching providers. The maximum gateway deadline is 75 seconds.
+
 ## Build and test
 
 From the `hosted` directory, use Go 1.23 or later and Python 3. The smoke test starts temporary loopback replicas, a controller and two workers, checks that both workers contributed, then stops the processes. It needs no model account or wallet.

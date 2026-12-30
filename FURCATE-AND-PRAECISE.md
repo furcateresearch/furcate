@@ -1,7 +1,15 @@
 # Furcate and Praecise
 
-Furcate is open source, Apache-2.0, and complete for anyone running their own machines. Praecise develops it and stewards it in the open.
+Praecise stewards the open Furcate project. FurcateOS runs on dedicated
+machines. The hosted gateway, controller and worker also run on existing
+hosts. The Apache-2.0 edition works without a commercial account.
 
-Praecise also offers Praecise Furcate, for organisations that run Furcate in production: fleet operation out of the box, edge and cloud deployments, and support. None of it is needed to run Furcate, and nothing in this repository depends on it.
+[Praecise Engine](https://github.com/Praecise/praecise-engine) executes
+models. Its open-source Cluster scheduler can select eligible inference
+workers through the [optional gateway adapter](hosted/README.md#praecise-cluster).
+Furcate controls site access and shared capacity. The operator decides
+which workers may receive a request.
 
-More at https://praecise.com.
+Rivier offers [Furcate Enterprise](https://furcate.rivier.ai/) for production
+sites and [Rivier Stacks](https://stacks.rivier.ai/) to manage enrolled
+machines and view assigned compute networks. These services are optional.

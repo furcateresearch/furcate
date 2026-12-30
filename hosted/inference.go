@@ -31,6 +31,7 @@ type message struct {
 	Content string `json:"content"`
 }
 type completionRequest struct {
+	Remote bool `json:"praecise_remote,omitempty"`
 	generation
 	Model       string    `json:"model"`
 	Messages    []message `json:"messages"`

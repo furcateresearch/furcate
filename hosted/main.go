@@ -29,6 +29,7 @@ const chat = "/v1/chat/completions"
 const limit = 2 << 20
 
 type Backend struct {
+	Praecise        *praeciseConfig   `json:"praecise,omitempty"`
 	MachineID       string            `json:"machine_id,omitempty"`
 	MachineSlots    int               `json:"machine_slots,omitempty"`
 	JobCancel       bool              `json:"allow_job_cancel"`
@@ -58,6 +59,7 @@ type Config struct {
 	Backends     []Backend `json:"backends"`
 }
 type worker struct {
+	advisor                        *advisor
 	machine                        *machine
 	targets                        map[string]string
 	refreshing                     chan struct{}
@@ -135,7 +137,30 @@ func newPool(c Config) (*pool, error) {
 	machines := map[string]*machine{}
 	seen := map[string]bool{}
 	routes := map[string]bool{}
+	plans := map[string]bool{}
 	for _, b := range c.Backends {
+		if b.Praecise != nil {
+			a, err := newAdvisor(b)
+			if err != nil {
+				return nil, err
+			}
+			if plans[a.cfg.Plan] || !identifier.MatchString(b.MachineID) {
+				return nil, errors.New("duplicate Praecise plan or invalid machine")
+			}
+			plans[a.cfg.Plan] = true
+			m := machines[b.MachineID]
+			if m == nil {
+				m = &machine{limit: b.MachineSlots}
+				machines[b.MachineID] = m
+			}
+			if m.limit != b.MachineSlots {
+				return nil, errors.New("inconsistent machine capacity")
+			}
+			alias := a.cfg.Alias
+			p.aliases = append(p.aliases, alias)
+			p.nodes = append(p.nodes, &worker{provider: "praecise", advisor: a, machine: m, slots: 1, bindings: map[string]binding{alias: {ID: a.cfg.Model, Limit: a.cfg.Max}}})
+			continue
+		}
 		u, e := url.Parse(b.URL)
 		if e != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || b.Slots < 1 || b.Slots > 64 || seen[u.Host] || u.Host == c.Listen {
 			return nil, errors.New("invalid or duplicate backend or slots outside 1..64")
@@ -242,6 +267,28 @@ func newPool(c Config) (*pool, error) {
 		}
 		seen[u.Host] = true
 		p.nodes = append(p.nodes, w)
+	}
+	for _, n := range p.nodes {
+		if n.advisor == nil {
+			continue
+		}
+		alias := n.advisor.cfg.Alias
+		for _, other := range p.nodes {
+			if other == n {
+				continue
+			}
+			_, bound := other.bindings[alias]
+			if bound || other.targets[alias] != "" {
+				return nil, errors.New("Praecise aliases must be exclusive")
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err := n.advisor.exchange(ctx, "probe", 1, n.advisor.cfg.Remote, true)
+		cancel()
+		n.advisor.stop()
+		if err != nil {
+			return nil, errors.New("Praecise plan failed preflight")
+		}
 	}
 	for _, w := range p.nodes {
 		if len(w.targets) == 0 {
@@ -426,6 +473,14 @@ func (p *pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	failed := false
 	defer func() { p.release(n, failed) }()
+	if n.advisor != nil {
+		failed = p.advise(w, r, n, q)
+		return
+	}
+	if q.Remote {
+		fail(w, 400, "remote opt-in requires a Praecise alias")
+		return
+	}
 	// Re-encode validated fields. Never forward caller headers, credentials or URLs.
 	alias := q.Model
 	q.Model = selected.ID
@@ -578,6 +633,7 @@ func main() {
 		}
 		return
 	}
+	defer p.closeAdvisors()
 	serve(cfg.Listen, p)
 }
 func readRole(path string, v any) {

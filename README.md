@@ -4,6 +4,14 @@ Furcate is an open-source operating system for running a private AI fleet or neo
 
 This repository contains the Apache-2.0 edition. A site can range from a single computer to a rack of servers with small devices attached for sensing and actuation.
 
+## Machine policy and inference
+
+Furcate manages site access, worker permissions and shared capacity.
+An optional [Praecise Cluster backend](hosted/README.md#praecise-cluster)
+chooses an inference worker within those limits. Praecise Engine executes
+the model. The adapter is off by default. Existing provider connections
+do not need a second model service.
+
 ## Choose a deployment
 
 | Starting point | First step | What to verify |
@@ -120,7 +128,7 @@ The OS image is built with mkosi; see `os/` for the board layers and `os/build.s
 
 ## Furcate and Praecise
 
-Praecise develops and stewards Furcate in the open. Production fleets, edge and cloud deployments, and support come from Praecise; see [FURCATE-AND-PRAECISE.md](FURCATE-AND-PRAECISE.md).
+Praecise develops and stewards Furcate in the open. Rivier offers Furcate Enterprise and Rivier Stacks for production fleets. See [FURCATE-AND-PRAECISE.md](FURCATE-AND-PRAECISE.md).
 
 ## Licence
 

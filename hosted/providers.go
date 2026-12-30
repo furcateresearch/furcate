@@ -260,6 +260,8 @@ func (p *pool) capacity(ctx context.Context) []map[string]any {
 		var details map[string]any
 		var e error
 		switch {
+		case n.advisor != nil:
+			details = n.advisor.report()
 		case n.provider == "tenzro":
 			details, e = n.tenzroCapacity(ctx, p.client)
 		case n.poolID != "":
