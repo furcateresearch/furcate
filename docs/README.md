@@ -2,6 +2,8 @@
 
 | Document | What it covers |
 |---|---|
+| [Agent sessions](../hosted/AGENTS-GUIDE.md) | Share one MiniCPM planner, verify handoffs, follow up and resolve a stalled session |
+| [Hosted deployment](../hosted/README.md) | Run workers on existing computers and keep them connected across networks |
 | [local-ai.md](local-ai.md) | A private local-AI setup end to end: a Raspberry Pi 5 gateway serving models, and a leaf that asks it questions |
 | [leaf-tier.md](leaf-tier.md) | The three node roles (sensing, micro processing, small processing), the medium and large rungs above them, and how each rung verifies the one below |
 | [leaf-devices/supported-hardware.md](leaf-devices/supported-hardware.md) | Which parts Furcate covers, at which position in the cascade, and how far each is verified |

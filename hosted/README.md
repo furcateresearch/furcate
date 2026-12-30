@@ -153,7 +153,7 @@ go build -o furcate-hosted.exe .
 py -3 smoke.py .\furcate-hosted.exe
 ```
 
-Look for `PASS controller and two workers`. If Python is installed without the Windows launcher, use `python` in place of `py -3`. In subsequent commands, invoke the local binary as `./furcate-hosted` or `.\furcate-hosted.exe` unless it is on PATH.
+Look for `PASS controller and two workers` and `PASS operator and two agents with a simulated catalog planner`. If Python is installed without the Windows launcher, use `python` in place of `py -3`. In subsequent commands, invoke the local binary as `./furcate-hosted` or `.\furcate-hosted.exe` unless it is on PATH.
 
 Run `go test -race ./...` on a supported development host. On a Mac with shasum installed, `sh build.sh` builds unsigned amd64 and arm64 binaries for all three systems. Run `(cd dist && shasum -a 256 -c SHA256SUMS)` to check the output against the local manifest.
 
@@ -226,6 +226,16 @@ Furcate passes through the signed JSON. Tenzro validates authorization and repla
 
 ## Coordinate agents
 
+Choose the interface that matches the work.
+
+| Goal | Interface | Who holds authority |
+|---|---|---|
+| Ask workers to exchange findings and run approved checks | [Session client](AGENTS-GUIDE.md#operate-a-session) | Dedicated team principal and participating workers |
+| Submit a specific task with fixed parameters and dependencies | Task API below | Regular agent and any required reviewer |
+| Inspect progress without starting work | [Read-only monitoring](#read-only-monitoring) | Observer attached to one principal |
+
+A team principal cannot submit ordinary tasks. The examples below use a regular task principal.
+
 Keep each file below in a private working directory. Generate a different random token per principal. Only distribute that principal's own token. Use synchronized clocks. Bind the controller to loopback and use an authenticated tunnel or an HTTPS reverse proxy with client access controls to reach it remotely. The example runs on one host. Replace the listener and paths as appropriate.
 
 Save as controller.json and run `furcate-hosted -controller controller.json`.
@@ -282,6 +292,10 @@ The task ledger is a single bounded record. Updates compare the committed modifi
 Run `python3 quorum.py ./furcate-hosted /path/to/etcd` on an isolated development machine with etcdctl next to etcd. The test starts three temporary loopback replicas and two controllers, stops a controller and the elected leader, checks workers and minority refusal, then restores quorum and verifies recovery. It never connects to a configured production cluster.
 
 ## Read-only monitoring
+
+For a team, use `GET /v1/sessions/{id}` with the observer for that team.
+The session summary omits conversation text and numeric sums. Give the
+operator a separate primary credential for follow-ups and cancellation.
 
 Set an optional `observer_token_file` alongside the gateway's `token_file` and another on each controller principal with role `agent` that needs a dashboard. Generate independent random credentials using the same file rules as for primary keys. Never share them between roles, gateways or tenants. Reload every replica after rotation. Keep the primary files off dashboards. Omit the observer setting to disable access.
 
