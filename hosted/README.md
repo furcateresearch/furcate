@@ -2,6 +2,8 @@
 
 Run as a regular user on an existing computer. Use one binary for three separate roles. The gateway routes inference and private compute. A controller assigns typed work and keeps the ledger. A worker runs approved tasks, including local service recovery when explicitly configured. The gateway alone has no host control. None of the roles runs caller-supplied shell commands, loads model weights or splits tensors across machines. Existing Tenzro servers can stay on their own machines.
 
+See [Agent sessions](AGENTS-GUIDE.md) to coordinate existing nodes with a shared MiniCPM service. This optional mode uses the controller ledger and worker transport. The operator client runs with `-session`.
+
 ## Which process belongs where?
 
 | Role | Start with | Credential boundary |
@@ -39,7 +41,7 @@ do not create site admissions.
 
 Create two separate credentials. Store a randomly generated bridge token in an owner-only file and provision an authorized Tenzro identity through your normal operator process. Do not copy tokens into JSON or command lines. On Linux or macOS you can generate the bridge token with `(umask 077; openssl rand -hex 32 > bridge.token)` in a new private directory. On Windows use the same file format under your user profile with permissions restricted to your account.
 
-Save this as `gateway.json`. File paths are relative to the process working directory. Use an existing upstream key file or an authorized bearer token. Both token files must contain at least 32 non-whitespace characters.
+Save this as `gateway.json`. The two-agent smoke test uses this example with temporary credentials and a synthetic local catalog. File paths are relative to the process working directory. Use an existing upstream key file or an authorized bearer token. Both token files must contain at least 32 non-whitespace characters.
 
 ```json
 {

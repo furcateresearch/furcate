@@ -17,7 +17,8 @@ import (
 )
 
 type principal struct {
-	ObserverFile string `json:"observer_token_file,omitempty"`
+	Team         *teamPolicy `json:"team,omitempty"`
+	ObserverFile string      `json:"observer_token_file,omitempty"`
 	observer     string
 	MaxActive    int      `json:"max_active,omitempty"`
 	TokenBudget  int64    `json:"token_budget,omitempty"`
@@ -45,6 +46,7 @@ type controller struct {
 	changed          chan struct{}
 }
 type plan struct {
+	Coordination *coordination `json:"coordination,omitempty"`
 	generation
 	MaxTokens      int      `json:"max_tokens,omitempty"`
 	OnProbeFailure bool     `json:"on_probe_failure,omitempty"`
@@ -76,6 +78,7 @@ type task struct {
 	Events   []string `json:"events"`
 }
 type assignment struct {
+	Coordination *coordination `json:"coordination,omitempty"`
 	generation
 	MaxTokens int     `json:"max_tokens,omitempty"`
 	Prompt    string  `json:"prompt,omitempty"`
@@ -107,7 +110,7 @@ func sign(a assignment, r receipt, key string) string {
 }
 func (c *controller) assignment(t *task, s *shard) assignment {
 	p := t.Plan
-	a := assignment{Site: c.cfg.Site, ID: p.ID, Kind: p.Kind, Target: p.Target, Index: s.Index, Attempt: s.Attempt, Until: s.Until, Owner: s.Owner}
+	a := assignment{Coordination: p.Coordination, Site: c.cfg.Site, ID: p.ID, Kind: p.Kind, Target: p.Target, Index: s.Index, Attempt: s.Attempt, Until: s.Until, Owner: s.Owner}
 	if p.Kind == "infer" {
 		a.Prompt = p.Prompts[s.Index]
 		a.generation = p.generation
@@ -145,6 +148,9 @@ func newController(cfg controlConfig) (*controller, error) {
 			keys[p.observer] = true
 		}
 	}
+	if err := validateTeams(cfg); err != nil {
+		return nil, err
+	}
 	l, e := openLedger(cfg)
 	if e != nil {
 		return nil, e
@@ -168,6 +174,10 @@ func (c *controller) validate(p principal, b plan, now int64) bool {
 		return false
 	}
 	switch b.Kind {
+	case "turn":
+		if b.Coordination == nil || b.Coordination.Note == nil || len(b.Agents) != 1 || b.Target != "" || len(b.Values) != 0 {
+			return false
+		}
 	case "infer":
 		if !identifier.MatchString(b.Target) || len(b.Agents) != len(b.Prompts) || len(b.Values) != 0 {
 			return false
@@ -464,17 +474,23 @@ func progress(t *task) any {
 	}
 	v := map[string]any{"author": t.Author, "approval": t.Approval, "state": t.State, "shards": shards,
 		"plan": map[string]any{"id": b.ID, "kind": b.Kind, "target": b.Target, "after": b.After, "deadline": b.Deadline}}
-	if b.Kind == "sum" && t.State == "completed" {
+	if b.Coordination == nil && b.Kind == "sum" && t.State == "completed" {
 		v["sum"] = t.Sum
 	}
 	return v
 }
 
 func (c *controller) act(s snapshot, p principal, path, method string, raw []byte, now int64) (int, any, bool) {
+	if path == "/v1/sessions" || strings.HasPrefix(path, "/v1/sessions/") {
+		return c.sessionAPI(s, p, path, method, raw, now)
+	}
 	if path == "/v1/tasks" && method == "POST" && p.Role == "agent" {
 		var b plan
 		if !decode(raw, &b) || !identifier.MatchString(b.ID) {
 			return 400, nil, false
+		}
+		if p.Team != nil || b.Coordination != nil || b.Kind == "turn" || internalTaskID.MatchString(b.ID) {
+			return 403, nil, false
 		}
 		if old := s.Jobs[b.ID]; old != nil {
 			x, _ := json.Marshal(old.Plan)
@@ -484,51 +500,7 @@ func (c *controller) act(s snapshot, p principal, path, method string, raw []byt
 			}
 			return 409, nil, false
 		}
-		if !c.validate(p, b, now) {
-			return 403, nil, false
-		}
-		if !withinBudget(s, p, b) {
-			return 429, nil, false
-		}
-		if b.After != "" {
-			parent := s.Jobs[b.After]
-			if parent == nil || parent.Author != p.Name || b.OnProbeFailure && (parent.Plan.Kind != "probe" || parent.Plan.Target != b.Target || !slices.Equal(parent.Plan.Agents, b.Agents)) {
-				return 403, nil, false
-			}
-		}
-		if b.After != "" {
-			for depth, cur := 0, s.Jobs[b.After]; cur != nil; depth, cur = depth+1, s.Jobs[cur.Plan.After] {
-				if depth >= 16 {
-					return 400, nil, false
-				}
-			}
-		}
-		t := &task{Created: now, Plan: b, Author: p.Name, State: "queued"}
-		if b.Kind == "restore" {
-			for _, other := range s.Jobs {
-				if other.Plan.Kind == "restore" && other.Plan.Target == b.Target && (!terminal(other) || other.State == "uncertain") {
-					return 409, nil, false
-				}
-			}
-			t.State = "approval"
-		}
-		for i := range b.Agents {
-			t.Shards = append(t.Shards, shard{Index: i})
-		}
-		t.event(now, "submitted "+p.Name)
-		encoded, _ := json.Marshal(s)
-		requested, _ := json.Marshal(b)
-		reserve := len(encoded) + len(requested) + 4096
-		for _, job := range s.Jobs {
-			if !terminal(job) {
-				reserve += remaining(job)
-			}
-		}
-		if reserve+remaining(t) > 700*1024 {
-			return 507, nil, false
-		}
-		s.Jobs[b.ID] = t
-		return 201, t, true
+		return c.submit(s, p, b, now)
 	}
 	if path == "/v1/claim" && method == "POST" && p.Role == "worker" {
 		if a := c.claim(s, p, now); a != nil {
@@ -586,6 +558,12 @@ func (c *controller) act(s snapshot, p principal, path, method string, raw []byt
 	}
 	owner := t.Author == p.Name && p.Role == "agent"
 	reviewer := p.Role == "approver" && permitted(p, t.Plan.Kind, t.Plan.Target)
+	if t.Plan.Coordination != nil && reviewer && method == "GET" && op == "" {
+		return 200, progress(t), false
+	}
+	if t.Plan.Coordination != nil && !(reviewer && op == "resolve") {
+		return 404, nil, false
+	}
 	if method == "GET" && op == "" && (owner || reviewer) {
 		return 200, t, false
 	}
@@ -641,7 +619,7 @@ func (c *controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if p.Role == "observer" {
-		if r.Method != "GET" || !strings.HasPrefix(r.URL.Path, "/v1/tasks/") {
+		if r.Method != "GET" || (!strings.HasPrefix(r.URL.Path, "/v1/tasks/") && !strings.HasPrefix(r.URL.Path, "/v1/sessions/")) {
 			fail(w, 403, "read only")
 			return
 		}
@@ -715,9 +693,11 @@ func (c *controller) transaction(ctx context.Context, p principal, path, method 
 	}
 	now := c.now().Unix()
 	expired := expire(s, now)
+	expired = c.progressSessions(s, now) || expired
 	code, v, changed := c.act(s, p, path, method, raw, now)
 	if changed {
 		cascade(s, now)
+		c.progressSessions(s, now)
 	}
 	if changed || expired {
 		if err := ctx.Err(); err != nil {
@@ -732,4 +712,55 @@ func (c *controller) transaction(ctx context.Context, p principal, path, method 
 		}
 	}
 	return code, v, nil
+}
+
+func (c *controller) submit(s snapshot, p principal, b plan, now int64) (int, any, bool) {
+	if s.Jobs[b.ID] != nil {
+		return 409, nil, false
+	}
+	if !c.validate(p, b, now) {
+		return 403, nil, false
+	}
+	if !withinBudget(s, p, b) {
+		return 429, nil, false
+	}
+	if b.After != "" {
+		parent := s.Jobs[b.After]
+		if parent == nil || parent.Plan.Coordination != nil || parent.Author != p.Name || b.OnProbeFailure && (parent.Plan.Kind != "probe" || parent.Plan.Target != b.Target || !slices.Equal(parent.Plan.Agents, b.Agents)) {
+			return 403, nil, false
+		}
+	}
+	if b.After != "" {
+		for depth, cur := 0, s.Jobs[b.After]; cur != nil; depth, cur = depth+1, s.Jobs[cur.Plan.After] {
+			if depth >= 16 {
+				return 400, nil, false
+			}
+		}
+	}
+	t := &task{Created: now, Plan: b, Author: p.Name, State: "queued"}
+	if b.Kind == "restore" {
+		for _, other := range s.Jobs {
+			if other.Plan.Kind == "restore" && other.Plan.Target == b.Target && (!terminal(other) || other.State == "uncertain") {
+				return 409, nil, false
+			}
+		}
+		t.State = "approval"
+	}
+	for i := range b.Agents {
+		t.Shards = append(t.Shards, shard{Index: i})
+	}
+	t.event(now, "submitted "+p.Name)
+	encoded, _ := json.Marshal(s)
+	requested, _ := json.Marshal(b)
+	reserve := len(encoded) + len(requested) + 4096
+	for _, job := range s.Jobs {
+		if !terminal(job) {
+			reserve += remaining(job)
+		}
+	}
+	if reserve+remaining(t) > 700*1024 {
+		return 507, nil, false
+	}
+	s.Jobs[b.ID] = t
+	return 201, t, true
 }

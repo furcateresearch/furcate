@@ -6,6 +6,11 @@ This repository contains the Apache-2.0 edition. A site can range from a single 
 
 ## Machine policy and inference
 
+[Agent sessions](hosted/AGENTS-GUIDE.md) let workers exchange messages and
+delegate approved checks through one shared MiniCPM planner. Each node
+enforces its own permissions. The operator can inspect receipts, follow up
+or cancel without exposing a remote shell.
+
 Furcate manages site access, worker permissions and shared capacity.
 An optional [Praecise Cluster backend](hosted/README.md#praecise-cluster)
 chooses an inference worker within those limits. Praecise Engine executes
