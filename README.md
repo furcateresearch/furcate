@@ -11,6 +11,12 @@ delegate approved checks through one shared MiniCPM planner. Each node
 enforces its own permissions. The operator can inspect receipts, follow up
 or cancel without exposing a remote shell.
 
+Start with the [offline two-worker test](hosted/AGENTS-GUIDE.md#verify-without-a-model).
+For a live session, [assign the planner and members](hosted/AGENTS-GUIDE.md#assign-a-team)
+and [verify a round trip](hosted/AGENTS-GUIDE.md#verify-a-handoff).
+If the model host changes networks, use the [private worker transport](hosted/README.md#workers-that-change-networks).
+Keep the model endpoint local to that host.
+
 Furcate manages site access, worker permissions and shared capacity.
 An optional [Praecise Cluster backend](hosted/README.md#praecise-cluster)
 chooses an inference worker within those limits. Praecise Engine executes
