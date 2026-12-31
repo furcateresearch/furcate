@@ -1,5 +1,9 @@
 # Furcate
 
+Praecise LTD owns and develops Furcate. It maintains the open-source core and the Linux kernel integration for FurcateOS, the distribution for distributed computing. Praecise also develops and maintains [Furcate Silos](https://furcate.org/silos/), a separate mobile OS project.
+
+Rivier is an independent company and licensing partner of Praecise. Rivier owns and maintains its [Furcate Enterprise](https://furcate.rivier.ai/) distribution.
+
 Furcate is an open-source operating system for running a private AI fleet or neocloud. Install the Linux system on dedicated machines, or run the hosted gateway, controller and workers on computers you already use. Local workloads can run without a cloud account.
 
 This repository contains the Apache-2.0 edition. A site can range from a single computer to a rack of servers with small devices attached for sensing and actuation.
