@@ -1,6 +1,6 @@
 # Furcate
 
-Praecise LTD owns and develops Furcate. It maintains the open-source core and the Linux kernel integration for FurcateOS, the distribution for distributed computing. Praecise also develops and maintains [Furcate Silos](https://furcate.org/silos/), a separate mobile OS project.
+Praecise LTD owns and develops Furcate. It maintains the open-source core and the Linux kernel integration for FurcateOS, the distribution for distributed computing. Furcate’s vision of owner-operated infrastructure informs [Public Protocol for Mobile](https://publicprotocol.org/mobile/). Public Protocol leads the project with Praecise and Rivier as development partners.
 
 Rivier is an independent company and licensing partner of Praecise. Rivier owns and maintains its [Furcate Enterprise](https://furcate.rivier.ai/) distribution.
 
